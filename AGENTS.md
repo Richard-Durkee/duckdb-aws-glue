@@ -51,6 +51,11 @@ SQLLogicTests under `test/sql/`. They need a `--test-config` that sets `GLUE_CAT
   A `credential_process` profile isn't resolved under the runner's HOME: export its credentials first
   (`eval "$(aws configure export-credentials --profile <p> --format env)"`).
 
+- The cloud tests run as parallel shards, each on a Glue database of its own: a test names its tables with
+  `{GLUE_TEST_DB}` (never `default`, also not in an expected path), and a listing of the whole account is filtered to
+  it or the test goes in `test/configs/cloud_serial_tests.txt`. `python3 scripts/shard_tests.py --check` checks this;
+  it runs on every pull request in `LocalGlueTests.yml`.
+
 Single test:
 
 ```sh

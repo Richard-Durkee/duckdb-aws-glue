@@ -45,6 +45,8 @@ DEFAULT_DATABASE = re.compile(
     r"""\."?default"?\.|"DatabaseName"\s*:\s*"default"|DEFAULT_SCHEMA\s+'default'|\(\s*'default'""",
     re.IGNORECASE,
 )
+# A path under the shared default database's directory, in a statement or in an expected result
+DEFAULT_PATH = re.compile(r"/default/", re.IGNORECASE)
 # A listing of what the whole account holds: it sees the databases the other shards create
 ACCOUNT_LISTING = re.compile(
     r"duckdb_schemas\s*\(|information_schema\.schemata|SHOW\s+ALL\s+TABLES|SHOW\s+(?:SCHEMAS|DATABASES)"
@@ -130,6 +132,9 @@ def problems(source, serial):
         if not serial and ACCOUNT_LISTING.search(statement) and not SHARD_FILTER.search(statement):
             found["listing"].append((number, sql))
     if not serial:
+        for number, line in enumerate(source.splitlines(), 1):
+            if not line.lstrip().startswith("#") and DEFAULT_PATH.search(line):
+                found["default"].append((number, line.strip()))
         _, unreadable = created_databases(source)
         for target in unreadable:
             found["name"].append((source[: source.find(target)].count("\n") + 1, target))

@@ -12,6 +12,13 @@ on:
   workflow_dispatch:
 
 jobs:
+  shard-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tests can run as cloud shards
+        run: python3 scripts/shard_tests.py --check
+
   local-glue-tests:
     # ubuntu-26.04 (GCC 15.2) fails to build vcpkg's snappy 1.2.2: __m256i used without <immintrin.h>
     runs-on: ubuntu-24.04

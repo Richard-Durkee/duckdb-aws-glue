@@ -44,18 +44,28 @@ private:
 		pos++;
 	}
 
-	//! Read a type name
+	static bool IsTypeDelimiter(char c) {
+		return c == '<' || c == '>' || c == ',' || c == ':' || c == '(' || c == ')';
+	}
+
+	//! Read a type name of one or several words, as in 'timestamp with time zone'
 	string ReadIdentifier() {
 		SkipWhitespace();
-		auto start = pos;
-		while (pos < input.size() && input[pos] != '<' && input[pos] != '>' && input[pos] != ',' && input[pos] != ':' &&
-		       input[pos] != '(' && input[pos] != ')' && !StringUtil::CharacterIsSpace(input[pos])) {
-			pos++;
+		string result;
+		while (pos < input.size() && !IsTypeDelimiter(input[pos])) {
+			if (StringUtil::CharacterIsSpace(input[pos])) {
+				SkipWhitespace();
+				if (pos < input.size() && !IsTypeDelimiter(input[pos])) {
+					result += ' ';
+				}
+				continue;
+			}
+			result += input[pos++];
 		}
-		if (start == pos) {
+		if (result.empty()) {
 			throw InvalidInputException("Expected a type name in Glue type '%s' at position %d", input, pos);
 		}
-		return input.substr(start, pos - start);
+		return result;
 	}
 
 	//! Read a struct field name: everything up to its ':', as Hive allows spaces in field names, or quoted with
@@ -195,7 +205,8 @@ private:
 		if (name == "timestamp") {
 			return LogicalType::TIMESTAMP;
 		}
-		if (name == "timestamptz" || name == "timestamp with time zone" || name == "timestamp_with_local_time_zone") {
+		if (name == "timestamptz" || name == "timestamp with time zone" || name == "timestamp with local time zone" ||
+		    name == "timestamp_with_local_time_zone") {
 			return LogicalType::TIMESTAMP_TZ;
 		}
 		if (name == "uuid") {

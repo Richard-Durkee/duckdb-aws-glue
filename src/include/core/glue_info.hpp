@@ -42,6 +42,8 @@ struct GlueDatabaseInfo {
 	string catalog_id;
 	//! a Glue resource link (TargetDatabase set): a database of another catalog
 	bool is_resource_link = false;
+	//! the catalog a resource link points to (TargetDatabase.CatalogId), empty when Glue reports none
+	string target_catalog_id;
 	string name;
 	string description;
 	//! Optional S3 location tables of this database default to
@@ -71,6 +73,12 @@ struct GlueTableInfo {
 	string schema_name;
 	//! Table.DatabaseName as Glue returned it: through a resource link, the link's target database
 	string glue_database_name;
+	//! Table.CatalogId: the catalog the table resides in, empty when Glue reports none
+	string catalog_id;
+	//! a Glue table resource link (TargetTable set): a table of another catalog
+	bool is_resource_link = false;
+	//! the catalog a table resource link points to (TargetTable.CatalogId), empty when Glue reports none
+	string target_catalog_id;
 	//! The Glue TableType as written (EXTERNAL_TABLE, VIRTUAL_VIEW, ...), not the open table format
 	string glue_table_type;
 	GlueTableType table_type = GlueTableType::OTHER;

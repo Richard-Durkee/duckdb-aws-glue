@@ -15,6 +15,7 @@
 namespace duckdb {
 
 vector<GlueDatabaseInfo> GlueAPI::GetDatabases(ClientContext &context, GlueCatalog &catalog) {
+	auto allowed_account = catalog.AllowedAccount(context);
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	vector<GlueDatabaseInfo> result;
@@ -31,7 +32,11 @@ vector<GlueDatabaseInfo> GlueAPI::GetDatabases(ClientContext &context, GlueCatal
 		}
 		auto &databases = outcome.GetResult();
 		for (auto &database : databases.GetDatabaseList()) {
-			result.push_back(ToDatabaseInfo(database));
+			auto info = ToDatabaseInfo(database);
+			// not listed: reading it throws (GlueAPI::GetDatabase), which says why
+			if (!IsOfOtherAccount(allowed_account, info.catalog_id, info.is_resource_link, info.target_catalog_id)) {
+				result.push_back(std::move(info));
+			}
 		}
 		next_token = databases.GetNextToken();
 	} while (!next_token.empty());
@@ -40,6 +45,7 @@ vector<GlueDatabaseInfo> GlueAPI::GetDatabases(ClientContext &context, GlueCatal
 
 bool GlueAPI::GetDatabase(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                           GlueDatabaseInfo &result, string *raw_json) {
+	auto allowed_account = catalog.AllowedAccount(context);
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	Aws::Glue::Model::GetDatabaseRequest request;
@@ -53,7 +59,15 @@ bool GlueAPI::GetDatabase(ClientContext &context, GlueCatalog &catalog, const st
 		ThrowGlueError(outcome, StringUtil::Format("GetDatabase '%s'", database_name));
 	}
 	auto &database = outcome.GetResult().GetDatabase();
-	result = ToDatabaseInfo(database);
+	auto info = ToDatabaseInfo(database);
+	if (IsOfOtherAccount(allowed_account, info.catalog_id, info.is_resource_link, info.target_catalog_id)) {
+		throw PermissionException("Glue database '%s' %s, and Glue catalog '%s' was attached with "
+		                          "ALLOW_CROSS_ACCOUNT false",
+		                          database_name,
+		                          CrossAccountReason(info.catalog_id, info.is_resource_link),
+		                          catalog.options.path);
+	}
+	result = std::move(info);
 	if (raw_json) {
 		*raw_json = ToStdString(database.Jsonize().View().WriteReadable());
 	}

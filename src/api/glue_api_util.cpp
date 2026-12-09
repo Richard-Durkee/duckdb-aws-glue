@@ -34,6 +34,9 @@ GlueDatabaseInfo ToDatabaseInfo(const Aws::Glue::Model::Database &database) {
 		result.catalog_id = ToStdString(database.GetCatalogId());
 	}
 	result.is_resource_link = database.TargetDatabaseHasBeenSet();
+	if (result.is_resource_link && database.GetTargetDatabase().CatalogIdHasBeenSet()) {
+		result.target_catalog_id = ToStdString(database.GetTargetDatabase().GetCatalogId());
+	}
 	result.name = ToStdString(database.GetName());
 	result.description = ToStdString(database.GetDescription());
 	result.location_uri = ToStdString(database.GetLocationUri());
@@ -41,11 +44,35 @@ GlueDatabaseInfo ToDatabaseInfo(const Aws::Glue::Model::Database &database) {
 	return result;
 }
 
+bool IsOfOtherAccount(const string &account, const string &catalog_id, bool is_resource_link,
+                      const string &target_catalog_id) {
+	// a CatalogId is '<account>' or '<account>:<catalog>'
+	auto is_of_account = [&](const string &id) { return !id.empty() && id.substr(0, id.find(':')) == account; };
+	return !account.empty() && (!is_of_account(catalog_id) || (is_resource_link && !is_of_account(target_catalog_id)));
+}
+
+const char *CrossAccountReason(const string &catalog_id, bool is_resource_link) {
+	if (catalog_id.empty()) {
+		return "has no CatalogId, so its account can not be told";
+	}
+	if (is_resource_link) {
+		return "is a resource link to another AWS account, or to one that is not reported";
+	}
+	return "belongs to another AWS account";
+}
+
 GlueTableInfo ToTableInfo(const Aws::Glue::Model::Table &table, const string &schema_name) {
 	GlueTableInfo result;
 	result.name = ToStdString(table.GetName());
 	result.schema_name = schema_name;
 	result.glue_database_name = ToStdString(table.GetDatabaseName());
+	if (table.CatalogIdHasBeenSet()) {
+		result.catalog_id = ToStdString(table.GetCatalogId());
+	}
+	result.is_resource_link = table.TargetTableHasBeenSet();
+	if (result.is_resource_link && table.GetTargetTable().CatalogIdHasBeenSet()) {
+		result.target_catalog_id = ToStdString(table.GetTargetTable().GetCatalogId());
+	}
 	result.glue_table_type = ToStdString(table.GetTableType());
 	result.table_type = GlueTableTypeFromString(result.glue_table_type);
 	if (table.ViewOriginalTextHasBeenSet()) {

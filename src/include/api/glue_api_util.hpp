@@ -37,6 +37,13 @@ vector<GlueColumn> ToColumns(const Aws::Vector<Aws::Glue::Model::Column> &input)
 GlueDatabaseInfo ToDatabaseInfo(const Aws::Glue::Model::Database &database);
 //! Project a fetched Table; the result keeps the Table in 'fetched'
 GlueTableInfo ToTableInfo(const Aws::Glue::Model::Table &table, const string &schema_name);
+
+//! Whether a Glue entry is of another account than 'account' (GlueCatalog::AllowedAccount; empty allows all): its
+//! CatalogId and, for a resource link, its target's must be of 'account'. An unreported CatalogId is not
+bool IsOfOtherAccount(const string &account, const string &catalog_id, bool is_resource_link,
+                      const string &target_catalog_id);
+//! Why such an entry is refused, to complete "Glue table 'x' ..."
+const char *CrossAccountReason(const string &catalog_id, bool is_resource_link);
 Aws::Map<Aws::String, Aws::String> ToAwsMap(const unordered_map<string, string> &input);
 Aws::Vector<Aws::Glue::Model::Column> ToAwsColumns(const vector<GlueColumn> &input);
 Aws::Vector<Aws::String> ToAwsValues(const vector<string> &values);

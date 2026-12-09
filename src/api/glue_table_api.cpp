@@ -23,8 +23,8 @@
 namespace duckdb {
 
 static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientContext &context, GlueCatalog &catalog,
-                                         const string &database_name, bool single_page, optional_ptr<bool> has_more,
-                                         bool throw_if_denied) {
+                                         const string &allowed_account, const string &database_name, bool single_page,
+                                         optional_ptr<bool> has_more, bool throw_if_denied) {
 	vector<GlueTableInfo> result;
 	if (has_more) {
 		*has_more = false;
@@ -53,7 +53,11 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 		}
 		auto &tables = outcome.GetResult();
 		for (auto &table : tables.GetTableList()) {
-			result.push_back(ToTableInfo(table, database_name));
+			auto info = ToTableInfo(table, database_name);
+			// not listed: reading it throws (GlueAPI::GetTable), which says why
+			if (!IsOfOtherAccount(allowed_account, info.catalog_id, info.is_resource_link, info.target_catalog_id)) {
+				result.push_back(std::move(info));
+			}
 		}
 		next_token = tables.GetNextToken();
 		if (single_page) {
@@ -68,18 +72,21 @@ static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientCo
 
 vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                                          bool single_page, optional_ptr<bool> has_more, bool throw_if_denied) {
+	auto allowed_account = catalog.AllowedAccount(context);
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
-	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied);
+	return FetchTables(*client, context, catalog, allowed_account, database_name, single_page, has_more,
+	                   throw_if_denied);
 }
 
 class FetchDatabaseTablesTask : public BaseExecutorTask {
 public:
 	FetchDatabaseTablesTask(TaskExecutor &executor, ClientContext &context, Aws::Glue::GlueClient &client,
-	                        GlueCatalog &catalog, const vector<string> &database_names, atomic<idx_t> &next,
+	                        GlueCatalog &catalog, const string &allowed_account,
+	                        const vector<string> &database_names, atomic<idx_t> &next,
 	                        vector<GlueDatabaseTables> &results)
 	    : BaseExecutorTask(executor), context(context), client(client), catalog(catalog),
-	      database_names(database_names), next(next), results(results) {
+	      allowed_account(allowed_account), database_names(database_names), next(next), results(results) {
 	}
 
 	void ExecuteTask() override {
@@ -92,7 +99,7 @@ public:
 			try {
 				// a refused listing throws, as in GlueTableSet::LoadEntries, which handles it when the scan gets there
 				results[index].tables =
-				    FetchTables(client, context, catalog, database_names[index], false, nullptr, true);
+				    FetchTables(client, context, catalog, allowed_account, database_names[index], false, nullptr, true);
 				results[index].fetched = true;
 			} catch (const GlueException &) {
 				// the scan lists it again and reports the error there
@@ -107,6 +114,7 @@ private:
 	ClientContext &context;
 	Aws::Glue::GlueClient &client;
 	GlueCatalog &catalog;
+	const string &allowed_account;
 	const vector<string> &database_names;
 	atomic<idx_t> &next;
 	vector<GlueDatabaseTables> &results;
@@ -118,6 +126,7 @@ vector<GlueDatabaseTables> GlueAPI::GetTablesOfDatabases(ClientContext &context,
 	if (database_names.empty()) {
 		return results;
 	}
+	auto allowed_account = catalog.AllowedAccount(context);
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	atomic<idx_t> next(0);
@@ -125,7 +134,8 @@ vector<GlueDatabaseTables> GlueAPI::GetTablesOfDatabases(ClientContext &context,
 	auto tasks = MinValue<idx_t>(parallelism, database_names.size());
 	for (idx_t i = 0; i < tasks; i++) {
 		executor.ScheduleTask(
-		    make_uniq<FetchDatabaseTablesTask>(executor, context, *client, catalog, database_names, next, results));
+		    make_uniq<FetchDatabaseTablesTask>(executor, context, *client, catalog, allowed_account, database_names,
+		                                   next, results));
 	}
 	executor.WorkOnTasks();
 	context.BlockingInterruptCheck();
@@ -161,6 +171,7 @@ bool GlueAPI::GetAnyTableName(ClientContext &context, GlueCatalog &catalog, cons
 
 bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                        const string &table_name, GlueTableInfo &result, string *raw_json) {
+	auto allowed_account = catalog.AllowedAccount(context);
 	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	Aws::Glue::Model::GetTableRequest request;
@@ -175,7 +186,15 @@ bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const strin
 		ThrowGlueError(outcome, StringUtil::Format("GetTable '%s.%s'", database_name, table_name));
 	}
 	auto &table = outcome.GetResult().GetTable();
-	result = ToTableInfo(table, database_name);
+	auto info = ToTableInfo(table, database_name);
+	if (IsOfOtherAccount(allowed_account, info.catalog_id, info.is_resource_link, info.target_catalog_id)) {
+		throw PermissionException("Glue table '%s.%s' %s, and Glue catalog '%s' was attached with "
+		                          "ALLOW_CROSS_ACCOUNT false",
+		                          database_name, table_name,
+		                          CrossAccountReason(info.catalog_id, info.is_resource_link),
+		                          catalog.options.path);
+	}
+	result = std::move(info);
 	if (raw_json) {
 		*raw_json = ToStdString(table.Jsonize().View().WriteReadable());
 	}

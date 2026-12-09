@@ -114,6 +114,9 @@ public:
 
 	//! the CatalogId Glue reports in the response of GetDatabases call (during attach probe or first usage)
 	string FetchCatalogId(ClientContext &context);
+	//! The only account whose tables and databases may be read when ALLOW_CROSS_ACCOUNT is false, empty when any
+	//! may be. Throws when the account can not be told
+	string AllowedAccount(ClientContext &context);
 	//! Identifies the Glue catalog behind this attach (account, region and endpoint): attaches of the same one share
 	//! Glue's request rate. For ':' the account is asked from Glue (FetchCatalogId) unless already known
 	string GlueCatalogIdentity(ClientContext &context);

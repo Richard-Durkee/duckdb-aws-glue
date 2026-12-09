@@ -30,6 +30,8 @@ struct GlueAttachOptions {
 	bool verify_connection = true;
 	//! The attached Iceberg catalog that reads this catalog's Iceberg tables in Glue views
 	Identifier iceberg_catalog;
+	//! False refuses tables and databases of another account (reachable by Glue resource links)
+	bool allow_cross_account = true;
 };
 
 } // namespace duckdb

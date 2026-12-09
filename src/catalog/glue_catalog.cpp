@@ -494,6 +494,23 @@ string GlueCatalog::KnownCatalogId() {
 	return StartsWithAccountId(options.catalog_id) ? options.catalog_id : string();
 }
 
+string GlueCatalog::AllowedAccount(ClientContext &context) {
+	if (options.allow_cross_account) {
+		return string();
+	}
+	auto catalog_id = KnownCatalogId();
+	if (catalog_id.empty()) {
+		catalog_id = FetchCatalogId(context);
+	}
+	if (!StartsWithAccountId(catalog_id)) {
+		throw InvalidConfigurationException(
+		    "ALLOW_CROSS_ACCOUNT is false, but the account of Glue catalog '%s' can not be told: its ATTACH path names "
+		    "none and Glue reports no database of its own in it",
+		    options.path);
+	}
+	return catalog_id.substr(0, catalog_id.find(':'));
+}
+
 string GlueCatalog::GlueCatalogIdentity(ClientContext &context) {
 	// ':' is the credentials' default catalog: the id Glue reports names it like an explicit attach does
 	auto catalog_id = options.catalog_id.empty() ? FetchCatalogId(context) : options.catalog_id;

@@ -71,6 +71,8 @@ unique_ptr<Catalog> GlueAttach::Attach(optional_ptr<StorageExtensionInfo> storag
 			attach_options.default_schema = Identifier(entry.second.ToString());
 		} else if (lower_name == "verify_connection") {
 			attach_options.verify_connection = entry.second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		} else if (lower_name == "allow_cross_account") {
+			attach_options.allow_cross_account = entry.second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 		} else if (lower_name == "iceberg_catalog") {
 			attach_options.iceberg_catalog = Identifier(entry.second.ToString());
 		} else {
@@ -102,6 +104,8 @@ unique_ptr<Catalog> GlueAttach::Attach(optional_ptr<StorageExtensionInfo> storag
 	if (catalog->options.verify_connection) {
 		// also learns the catalog id
 		catalog->FetchCatalogId(context);
+		// fails here, not at the first query, when the account to allow can not be told
+		catalog->AllowedAccount(context);
 	}
 	if (!catalog->options.default_schema.empty()) {
 		GlueDatabaseInfo database;

@@ -25,6 +25,7 @@ Attach options:
 | `DEFAULT_SCHEMA`   | Glue database to use as the default schema                                   |
 | `READ_ONLY`        | refuse everything that changes the catalog: DML, DDL and the mutating `glue_*` partition functions |
 | `ICEBERG_CATALOG`  | an attached Iceberg catalog over the same Glue catalog; Glue views read their Iceberg tables from it (see [Views](#views)) |
+| `ALLOW_CROSS_ACCOUNT` | `false` refuses a table or database of another AWS account, which Glue resource links make reachable (default: true): a lookup throws, and listings leave the entry out. A resource link must name its target's `CatalogId`, and so must any entry, else it counts as another account. Does not cover the Iceberg catalog named by `ICEBERG_CATALOG` |
 
 ## Reading
 

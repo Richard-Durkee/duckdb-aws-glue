@@ -1,7 +1,7 @@
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/unordered_set.hpp"
-
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -34,6 +34,13 @@ struct HiveTableSampleEntry {
 	//! Null until the first scan of the table measures it. Shared and immutable once set: every scan of the table in
 	//! the query (self joins, subqueries, a CTE inlined twice) reads the one sample, after the lock is released
 	shared_ptr<const HiveTableSample> sample DUCKDB_GUARDED_BY(lock);
+};
+
+//! The data files a symlink table's location lists, read once per query
+struct HiveSymlinkEntry {
+	annotated_mutex lock;
+	//! Null until some scan first reads the manifests
+	shared_ptr<const vector<OpenFileInfo>> files DUCKDB_GUARDED_BY(lock);
 };
 
 //! The footers of a small unpartitioned parquet table's files, read once per query for every scan of the table
@@ -89,6 +96,10 @@ public:
 	shared_ptr<HiveTableSampleEntry> GetSample(const string &table);
 	//! 'key' identifies the table and how its footers are read
 	shared_ptr<HiveFooterEntry> GetFooters(const string &key);
+	//! 'key' identifies a symlink table's location and how it is read
+	shared_ptr<HiveSymlinkEntry> GetSymlinkTargets(const string &key);
+	//! The files the query's symlink manifests have listed so far
+	atomic<idx_t> symlink_files {0};
 	//! The recursive listing of 'directory', fetched page by page as it is read. With 'cache_in_connection' the
 	//! listing is kept beyond the query (glue_cache_listings)
 	shared_ptr<MultiFileList> GetDirectoryListing(ClientContext &context, const string &directory,
@@ -106,6 +117,7 @@ private:
 	unordered_map<string, shared_ptr<GlueTableEntry>> glue_tables DUCKDB_GUARDED_BY(lock);
 	unordered_map<string, shared_ptr<HiveTableSampleEntry>> samples DUCKDB_GUARDED_BY(lock);
 	unordered_map<string, shared_ptr<HiveFooterEntry>> footers DUCKDB_GUARDED_BY(lock);
+	unordered_map<string, shared_ptr<HiveSymlinkEntry>> symlinks DUCKDB_GUARDED_BY(lock);
 	idx_t scan_count DUCKDB_GUARDED_BY(lock) = 0;
 };
 

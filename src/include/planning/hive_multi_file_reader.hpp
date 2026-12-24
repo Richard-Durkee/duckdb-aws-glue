@@ -34,6 +34,8 @@ struct HiveScanInfo : public TableFunctionInfo {
 	vector<LogicalType> types;
 	//! The file format of the data files
 	HiveFileFormat file_format = HiveFileFormat::PARQUET;
+	//! SymlinkTextInputFormat: the table and partition locations hold manifests, text files listing the data files
+	bool symlink = false;
 	HiveCSVOptions csv_options;
 	HiveJSONOptions json_options;
 	//! The partition keys, in order
@@ -129,7 +131,8 @@ private:
 //! the files are matched to their partitions by prefix; otherwise, and for partitions elsewhere, every partition is
 //! one listing of its location, 16 at a time as tasks on DuckDB's threads. An unpartitioned table is one listing of the
 //! root location. A directory is listed once per query (scans and the sample share the listing); with
-//! glue_cache_listings the listings of Glue tables are kept for later statements of the connection as well.
+//! glue_cache_listings the listings of Glue tables are kept for later statements of the connection as well. A symlink
+//! table's locations hold manifests instead, and its data files are the ones they list (ListSymlinkTargets).
 class HiveMultiFileList : public LazyMultiFileList {
 public:
 	//! 'partition_indexes' are the partitions to read
@@ -235,8 +238,8 @@ private:
 	//! '<write id>_' while the statement writes the table it reads (INSERT INTO t SELECT ... FROM t): the files it
 	//! writes, which a listing continued after the write started can see, are not read
 	mutable string own_write_prefix;
-	//! The paths already in 'expanded_files'
-	mutable unordered_set<string> listed_files;
+	//! The paths already in 'expanded_files', each with the index of its partition
+	mutable unordered_map<string, idx_t> listed_files;
 	//! ComparableLocation of a registered partition location to its index in HiveScanInfo::Partitions(): the first
 	//! partition registered there
 	mutable unordered_map<string, idx_t> partition_by_location;
@@ -246,6 +249,8 @@ private:
 	mutable bool partition_locations_built = false;
 };
 
+//! Makes the open of 'file' read with the secret named 'file_secret', if any
+void CarryFileSecret(OpenFileInfo &file, const string &file_secret);
 //! Bind the reader for the file format (read_parquet, read_csv, read_json or read_avro) over the partitions of
 //! 'scan_info' with the HiveMultiFileReader. Returns the bound table function and fills in 'bind_data'; the scan
 //! produces exactly the columns of 'scan_info'. No file is listed or opened here.

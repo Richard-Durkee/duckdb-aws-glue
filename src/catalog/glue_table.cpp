@@ -214,10 +214,11 @@ unique_ptr<CreateInfo> GlueTable::GetInfo() const {
 // Scan
 //===--------------------------------------------------------------------===//
 TableFunction GlueTable::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
-	// only Hive (Glue native) tables can be read
+	// only Hive (Glue native) and symlink tables can be read
 	auto format = table_info.GetFormat();
 	switch (format.format) {
 	case GlueFormat::HIVE:
+	case GlueFormat::SYMLINK:
 		if (table_info.IsPartitionProjected()) {
 			// Athena derives the partitions from the projection.* parameters and ignores the registered ones, which
 			// such a table usually has none of: reading the registered partitions would silently return no or wrong
@@ -264,6 +265,7 @@ TableFunction GlueTable::GetHiveScanFunction(ClientContext &context, unique_ptr<
 			                   table_info.schema_name, table_info.name, property);
 		}
 	}
+	scan_info->symlink = table_info.GetFormat().format == GlueFormat::SYMLINK;
 	scan_info->file_secret = GlueFileCredentialsCallback::Get(context, *this);
 	for (auto &column : GetColumns().Logical()) {
 		scan_info->names.push_back(column.Name());

@@ -4,6 +4,7 @@
 #include "core/hive_location.hpp"
 #include "planning/glue_partition_expression.hpp"
 #include "planning/hive_query_cache.hpp"
+#include "planning/hive_symlink.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "core/glue_log_types.hpp"
 #include "catalog/glue_transaction.hpp"
@@ -203,8 +204,11 @@ ErrorData HiveScanInfo::PartitionStorageMismatch(const GluePartitionInfo &partit
 	}
 	string stored_as;
 	auto format = GlueTableFormat::Detect(partition_storage);
-	if (!format.IsHive()) {
+	if (!format.IsHive() && format.format != GlueFormat::SYMLINK) {
 		stored_as = format.Describe(partition_storage);
+	} else if ((format.format == GlueFormat::SYMLINK) != symlink) {
+		// a manifest must not be read as data, nor data as a manifest
+		stored_as = symlink ? "data files" : "symlink manifests";
 	} else {
 		try {
 			auto partition_format = partition_storage.GetFileFormat();
@@ -317,8 +321,7 @@ static bool CacheListings(ClientContext &context, const HiveScanInfo &scan_info)
 	       BooleanValue::Get(enabled);
 }
 
-//! Makes the open of 'file' read with the secret named 'file_secret', if any
-static void CarryFileSecret(OpenFileInfo &file, const string &file_secret) {
+void CarryFileSecret(OpenFileInfo &file, const string &file_secret) {
 	if (file_secret.empty()) {
 		return;
 	}
@@ -475,7 +478,10 @@ void HiveMultiFileList::PlanListings() const {
 	auto partition_requests = below_root.size();
 	bool list_root;
 	auto threshold = ListingThreshold(client_context);
-	if (scan_info->PartitionsFiltered()) {
+	if (scan_info->symlink) {
+		// manifests list files anywhere: a listing of the root can not tell which partition a file belongs to
+		list_root = false;
+	} else if (scan_info->PartitionsFiltered()) {
 		// Glue returned only the partitions read, so listing the table location would return the files of the ones it
 		// left out. Ahead of hive_partition_listing_threshold, which counts partitions and cannot know this
 		list_root = false;
@@ -603,8 +609,13 @@ void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) c
 	vector<vector<OpenFileInfo>> listed(locations.size());
 	auto cached = CacheListings(client_context, *scan_info);
 	// without the file secret: AddFile carries it
-	RunInParallel(client_context, locations.size(),
-	              [&](idx_t i) { ListDataFiles(client_context, cached, locations[i], string(), listed[i]); });
+	RunInParallel(client_context, locations.size(), [&](idx_t i) {
+		if (scan_info->symlink) {
+			listed[i] = ListSymlinkTargets(client_context, *scan_info, locations[i]);
+		} else {
+			ListDataFiles(client_context, cached, locations[i], string(), listed[i]);
+		}
+	});
 	PathFilterEvaluator path_evaluator(client_context, path_filters);
 	BuildPartitionLocations();
 	unordered_set<idx_t> reading(partition_indexes.begin(), partition_indexes.end());
@@ -613,6 +624,11 @@ void HiveMultiFileList::ListPartitions(const vector<idx_t> &partition_indexes) c
 		auto comparable_size = ComparableLocation(locations[i]).size();
 		for (auto &file : listed[i]) {
 			if (!path_evaluator.Matches(file.path)) {
+				continue;
+			}
+			if (scan_info->symlink) {
+				// the files a partition's manifests list are its files, wherever they are
+				AddFile(std::move(file), optional_idx(partition_indexes[i]));
 				continue;
 			}
 			// skip files of another partition registered at a location nested inside this one
@@ -634,7 +650,16 @@ void HiveMultiFileList::AddFile(OpenFileInfo file, optional_idx partition_index)
 	}
 	// Deduplicated per list: the scan info is shared with the copies of this list (the late materialization
 	// optimizer copies the bind data) and with the list before partition pruning, which all list the same files
-	if (!listed_files.insert(file.path).second) {
+	auto partition = partition_index.IsValid() ? partition_index.GetIndex() : DConstants::INVALID_INDEX;
+	// a manifest may spell a file's scheme either way
+	auto listed = listed_files.emplace(scan_info->symlink ? ComparableLocation(file.path) : file.path, partition);
+	if (!listed.second) {
+		if (scan_info->symlink && listed.first->second != partition) {
+			// Hive reads such a file once for each partition
+			throw NotImplementedException("Two partitions of Hive table '%s' list the file '%s' in their manifests, "
+			                              "which DuckDB can not read",
+			                              scan_info->Describe(), file.path);
+		}
 		return;
 	}
 	if (partition_index.IsValid()) {
@@ -668,6 +693,17 @@ bool HiveMultiFileList::ListRootUntilFile(ListingJob &job) const {
 			}
 		}
 		BuildPartitionLocations();
+	}
+	if (scan_info->symlink) {
+		// only an unpartitioned symlink table lists its root
+		D_ASSERT(!partitioned);
+		PathFilterEvaluator evaluator(client_context, path_filters);
+		for (auto &file : ListSymlinkTargets(client_context, *scan_info, scan_info->root_location)) {
+			if (evaluator.Matches(file.path)) {
+				AddFile(std::move(file), optional_idx());
+			}
+		}
+		return false;
 	}
 	auto root_prefix = root + "/";
 	auto comparable_size = ComparableLocation(root).size() + 1;
@@ -838,8 +874,12 @@ vector<OpenFileInfo> HiveMultiFileList::ListSampleDirectory() const {
 	vector<OpenFileInfo> files;
 	if (scan_info->partition_keys.empty()) {
 		vector<OpenFileInfo> listed;
-		ListDataFiles(client_context, CacheListings(client_context, *scan_info), scan_info->root_location,
-		              scan_info->file_secret, listed);
+		if (scan_info->symlink) {
+			listed = ListSymlinkTargets(client_context, *scan_info, scan_info->root_location);
+		} else {
+			ListDataFiles(client_context, CacheListings(client_context, *scan_info), scan_info->root_location,
+			              scan_info->file_secret, listed);
+		}
 		PathFilterEvaluator path_evaluator(client_context, path_filters);
 		for (auto &file : listed) {
 			if (path_evaluator.Matches(file.path)) {
@@ -857,6 +897,22 @@ vector<OpenFileInfo> HiveMultiFileList::ListSampleDirectory() const {
 	auto partition_index = listing_jobs[0].partitions[0];
 	auto location = (*scan_info->Partitions(client_context))[partition_index].location;
 	StringUtil::RTrim(location, "/");
+	if (scan_info->symlink) {
+		// a partition stored as data files has no manifests to sample; expanding the list reports it
+		if (scan_info->PartitionStorageMismatch((*scan_info->Partitions(client_context))[partition_index]).HasError()) {
+			return files;
+		}
+		PathFilterEvaluator evaluator(client_context, path_filters);
+		auto targets = ListSymlinkTargets(client_context, *scan_info, location);
+		lock_guard<mutex> guard(scan_info->file_partitions_lock);
+		for (auto &file : targets) {
+			if (evaluator.Matches(file.path)) {
+				scan_info->file_partitions.emplace(file.path, partition_index);
+				files.push_back(std::move(file));
+			}
+		}
+		return files;
+	}
 	vector<OpenFileInfo> listed;
 	ListDataFiles(client_context, CacheListings(client_context, *scan_info), location, scan_info->file_secret, listed);
 	// as ListPartitions keeps them: not the files of a partition registered at a location nested inside this one
@@ -1056,6 +1112,7 @@ static void HiveScanSerialize(Serializer &serializer, const optional_ptr<const F
 	                                                   info.table ? *indexes : vector<idx_t>());
 	serializer.WritePropertyWithDefault<string>(119, "partition_expression",
 	                                            info.table ? info.PartitionExpression() : string());
+	serializer.WritePropertyWithDefault<bool>(120, "symlink", info.symlink);
 }
 
 //! The Glue table a deserialized scan was bound to, while the catalog holds it as the scan read it: the same location
@@ -1156,6 +1213,7 @@ static unique_ptr<FunctionData> HiveScanDeserialize(Deserializer &deserializer, 
 	info->file_secret = deserializer.ReadPropertyWithDefault<string>(117, "file_secret");
 	auto partition_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(118, "partition_indexes");
 	info->SetPartitionExpression(deserializer.ReadPropertyWithDefault<string>(119, "partition_expression"));
+	info->symlink = deserializer.ReadPropertyWithDefault<bool>(120, "symlink");
 	if (partitions.size() != locations.size()) {
 		throw SerializationException("Hive scan of \"%s\": %d partitions but %d partition locations", info->table_name,
 		                             partitions.size(), locations.size());

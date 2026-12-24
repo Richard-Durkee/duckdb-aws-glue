@@ -31,7 +31,9 @@ Attach options:
 A table's format is read from its parameters (`table_type`, `spark.sql.sources.provider`, `metadata_location`) and
 otherwise from its InputFormat: Hudi tables (`HoodieParquetInputFormat`, ...) and symlink manifest tables
 (`SymlinkTextInputFormat`, e.g. a Delta `_symlink_format_manifest`) register a Parquet or text SerDe, so only the
-InputFormat tells them apart from a Hive table. They are listed but not read or written, like Iceberg and Delta.
+InputFormat tells them apart from a Hive table. Hudi tables are listed but not read or written, like Iceberg and
+Delta; [symlink tables](#symlink-tables) are read but not written. A table whose parameters say `DELTA` is a Delta table
+even when its InputFormat is `SymlinkTextInputFormat`.
 
 The SerDe of the Glue table decides the reader: ParquetHiveSerDe reads with `read_parquet` (columns by name),
 LazySimpleSerDe and OpenCSVSerde with `read_csv` (columns by position), the Hive and the OpenX JsonSerDe with
@@ -431,6 +433,8 @@ SELECT * FROM hive_scan('s3://bucket/warehouse/orders',
   `quote := '"'`, `escape := '\'` and `nullstr := '\N'` describe the files (an empty field is NULL unless `nullstr`
   says otherwise, as in `read_csv`); csv columns are matched by position, json keys by name. For json,
   `ignore_errors := true` reads a line that is not valid JSON as a row of NULLs.
+- `input_format := 'symlink'` (or `'org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat'`): the root and partition
+  locations hold manifests, read like those of a Glue [symlink table](#symlink-tables).
 - `partitions`: one struct per partition with a value for every partition key and an optional `location`; without
   a location the partition lives at `<root>/<key>=<value>/...`. The partition keys are the struct fields other than
   `location`, in that order, unless `partition_keys := [...]` names them. Without `partitions` the table is
@@ -471,6 +475,30 @@ a partition the filters pruned is not read, a filter the partition values decide
 scan without files is a relation without rows. A scan no reader call can read (a Parquet table with a `binary`
 column, or one whose query reads `$path`, `$file_size`, `$file_modified_time` or another virtual column) is rendered
 as the Glue table it reads, by name; a `hive_scan()` call then cannot be rendered.
+
+## Symlink tables
+
+The locations of a table with InputFormat `SymlinkTextInputFormat`, or of its partitions, hold manifests instead of
+data: every non-hidden file directly in the location is a text file that lists data files, one per line, which the
+SerDe's reader then scans. A line is a file, a glob (`*`, `?`, `[..]`; `*` does not cross a `/`) or a directory ending
+in `/` (the files directly in it). Globs and directories skip hidden files (`_*`, `.*`), directory markers and empty
+objects, and a file named explicitly is read. Blank lines and repeated `/` are ignored. A file listed twice is read once,
+and a file that two partitions read by one scan list fails it.
+
+A manifest is data: whoever can write it chooses the files that everyone who reads the table opens.
+
+- Only `s3://`, `s3a://` and `s3n://` paths are followed. Local paths, relative paths, other schemes, `.` and `..`
+  segments, `**`, backslashes and control characters fail the scan. A `?` is always a wildcard, so S3 URL parameters in a
+  line are never applied.
+- **Files in other buckets and prefixes are followed**, as Hive follows them, and are read with the credentials the
+  query has: the secret that matches each path. So a manifest can name anything the reader of the table can read.
+- A table with [file credentials](#file-credentials) follows only paths below the table location or the partition's.
+- Limits: 10,000 manifests per location, 64 MiB per manifest and 256 MiB per location, 4096 bytes per line, 10,000 glob
+  or directory lines per location and 1,000,000 files per query.
+- A line that is rejected is reported by its manifest and line number, not its text.
+
+Manifests are read once per query, and `glue_cache_listings` does not apply to them. Writes, `ALTER TABLE` and the
+partition functions are refused.
 
 ## File credentials
 

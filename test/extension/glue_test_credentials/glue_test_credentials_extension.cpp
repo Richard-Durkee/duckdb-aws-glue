@@ -32,6 +32,7 @@ namespace {
 
 //! The key id of the secret a table's file secret holds, unless it is given one
 static constexpr const char *CREDENTIALS_KEY_ID = "GLUE_TEST_CREDENTIALS";
+static constexpr const char *CREDENTIALS_SECRET = "glue_test_credentials_secret";
 
 //! An open or a listing of a file under the recorded directory
 struct RecordedRead {
@@ -135,6 +136,7 @@ private:
 struct TableCredentials {
 	string scope;
 	string key_id;
+	string secret;
 };
 
 //! The name of the secret a connection's transaction created for each table, so that the table's scans in it share
@@ -172,7 +174,7 @@ public:
 			auto secret = make_uniq<KeyValueSecret>(vector<string> {config.scope}, Identifier("s3"),
 			                                        Identifier("config"), Identifier(candidate));
 			secret->secret_map[Identifier("key_id")] = Value(config.key_id);
-			secret->secret_map[Identifier("secret")] = Value("glue_test_credentials_secret");
+			secret->secret_map[Identifier("secret")] = Value(config.secret);
 			secret->secret_map[Identifier("region")] = Value("us-east-1");
 			SecretManager::Get(context).RegisterSecret(CatalogTransaction::GetSystemCatalogTransaction(context),
 			                                           std::move(secret), OnCreateConflict::ERROR_ON_CONFLICT,
@@ -222,22 +224,23 @@ string NamedString(const FunctionParameters &parameters, const char *name, const
 }
 
 void SetCredentials(ClientContext &context, const string &catalog, const string &table, const string &scope,
-                    const string &key_id) {
+                    const string &key_id, const string &secret) {
 	auto &callback = GetTestCallback(context);
 	lock_guard<mutex> guard(callback.lock);
 	if (scope.empty()) {
 		callback.tables.erase(TableKey(catalog, table));
 		return;
 	}
-	callback.tables[TableKey(catalog, table)] = TableCredentials {scope, key_id};
+	callback.tables[TableKey(catalog, table)] = TableCredentials {scope, key_id, secret};
 }
 
-//! PRAGMA glue_test_credentials('<catalog>', '<table>', '<scope>'[, key_id = '<key id>']): the scans of the table of
-//! the attached catalog read with credentials for the scope, whose S3 secret has key id GLUE_TEST_CREDENTIALS (or
-//! key_id); an empty scope removes them
+//! PRAGMA glue_test_credentials('<catalog>', '<table>', '<scope>'[, key_id = '<key id>', secret = '<secret>']): the
+//! scans of the table of the attached catalog read with credentials for the scope, whose S3 secret has key id
+//! GLUE_TEST_CREDENTIALS (or key_id); an empty scope removes them
 void TableCredentialsPragma(ClientContext &context, const FunctionParameters &parameters) {
 	SetCredentials(context, parameters.values[0].GetValue<string>(), parameters.values[1].GetValue<string>(),
-	               parameters.values[2].GetValue<string>(), NamedString(parameters, "key_id", CREDENTIALS_KEY_ID));
+	               parameters.values[2].GetValue<string>(), NamedString(parameters, "key_id", CREDENTIALS_KEY_ID),
+	               NamedString(parameters, "secret", CREDENTIALS_SECRET));
 }
 
 //! PRAGMA glue_test_credentials_create('<catalog>', '<Glue Table JSON>'[, credentials = '<scope>']
@@ -274,7 +277,8 @@ void CreateTable(ClientContext &context, const FunctionParameters &parameters) {
 		                  string(outcome.GetError().GetMessage().c_str()));
 	}
 	SetCredentials(context, catalog_name, table.name, NamedString(parameters, "credentials", string()),
-	               NamedString(parameters, "key_id", CREDENTIALS_KEY_ID));
+	               NamedString(parameters, "key_id", CREDENTIALS_KEY_ID),
+	               NamedString(parameters, "secret", CREDENTIALS_SECRET));
 }
 
 //! PRAGMA glue_test_credentials_register: registers a second callback
@@ -373,14 +377,16 @@ void LoadInternal(ExtensionLoader &loader) {
 	                                   .AddPositionalOnly("catalog_name", LogicalType::VARCHAR)
 	                                   .AddPositionalOnly("table_name", LogicalType::VARCHAR)
 	                                   .AddPositionalOnly("scope", LogicalType::VARCHAR)
-	                                   .AddKeywordOnly("key_id", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))));
+	                                   .AddKeywordOnly("key_id", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+	                                   .AddKeywordOnly("secret", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))));
 	loader.RegisterFunction(
 	    PragmaFunction::PragmaCall(Identifier("glue_test_credentials_create"), CreateTable,
 	                               FunctionSignature()
 	                                   .AddPositionalOnly("catalog_name", LogicalType::VARCHAR)
 	                                   .AddPositionalOnly("table_json", LogicalType::VARCHAR)
 	                                   .AddKeywordOnly("credentials", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
-	                                   .AddKeywordOnly("key_id", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))));
+	                                   .AddKeywordOnly("key_id", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))
+	                                   .AddKeywordOnly("secret", LogicalType::VARCHAR, Value(LogicalType::VARCHAR))));
 	loader.RegisterFunction(
 	    PragmaFunction::PragmaCall(Identifier("glue_test_credentials_record"), RecordReads, {LogicalType::VARCHAR}));
 	loader.RegisterFunction(

@@ -275,7 +275,8 @@ static unique_ptr<NodeStatistics> UnsampledCardinality(ClientContext &context, c
 
 string HiveScanInfo::CacheKey() const {
 	if (catalog_name.empty()) {
-		return HiveQueryCache::TableKey(string(), string(), root_location);
+		// a hive_scan of the same root with and without symlink reads different files
+		return HiveQueryCache::TableKey(string(), symlink ? "symlink" : "", root_location);
 	}
 	return HiveQueryCache::TableKey(catalog_name, database_name, table_name);
 }

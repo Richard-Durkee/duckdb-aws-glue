@@ -120,6 +120,8 @@ void HiveQueryCache::QueryEnd(ClientContext &context) {
 	glue_tables.clear();
 	samples.clear();
 	footers.clear();
+	symlinks.clear();
+	symlink_files = 0;
 	scan_count = 0;
 }
 
@@ -157,6 +159,15 @@ shared_ptr<HiveFooterEntry> HiveQueryCache::GetFooters(const string &key) {
 	auto &entry = footers[key];
 	if (!entry) {
 		entry = make_shared_ptr<HiveFooterEntry>();
+	}
+	return entry;
+}
+
+shared_ptr<HiveSymlinkEntry> HiveQueryCache::GetSymlinkTargets(const string &key) {
+	annotated_lock_guard<annotated_mutex> guard(lock);
+	auto &entry = symlinks[key];
+	if (!entry) {
+		entry = make_shared_ptr<HiveSymlinkEntry>();
 	}
 	return entry;
 }

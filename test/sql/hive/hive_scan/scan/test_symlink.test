@@ -1,0 +1,546 @@
+# name: test/sql/hive/hive_scan/scan/test_symlink.test
+# description: hive_scan(input_format := 'symlink'): the locations hold manifests (SymlinkTextInputFormat) listing the data files
+# group: [scan]
+
+require httpfs
+
+require parquet
+
+require glue
+
+require-env DEFAULT_S3_LOCATION
+
+# the data files, outside the locations that hold the manifests
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT * FROM (VALUES (3, 'c'), (4, 'd')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data2.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT * FROM (VALUES (5, 'e')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/other.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT * FROM (VALUES (6, 'hidden')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/_hidden.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT * FROM (VALUES (7, 'nested')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/sub/nested.csv' (FORMAT csv, HEADER false);
+
+#---------------------------------------------------------------------------
+# a file per line, blank lines ignored
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT unnest(['{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', NULL, '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data2.csv']))
+TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files/symlink.txt' (FORMAT csv, HEADER false);
+
+query II
+SELECT id, name FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'})
+ORDER BY id;
+----
+1	a
+2	b
+3	c
+4	d
+
+# without symlink the manifest itself is read as data
+statement error
+SELECT id FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files', format := 'csv',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*Could not convert string.*
+
+# every file directly in the location is a manifest; hidden files and subdirectories are not
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/other.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files/more.txt' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT 'not a path') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files/_SUCCESS' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT 'not a path') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files/sub/not_a_manifest.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4, 5]
+
+# a hidden file named explicitly is read
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/_hidden.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_explicit_hidden/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_explicit_hidden', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[6]
+
+#---------------------------------------------------------------------------
+# globs and directories: hidden files and subdirectories are skipped
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data*.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_glob/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_glob', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4]
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/*') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_wildcard/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_wildcard', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4, 5]
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_directory/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_directory', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4, 5]
+
+# a glob that matches nothing reads no rows
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/nothing*.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_no_match/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_no_match', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+0
+
+# a location without manifests reads no rows
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_empty', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+0
+
+# a listed file that does not exist fails the scan
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/missing.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_missing/symlink.txt' (FORMAT csv, HEADER false);
+
+statement error
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_missing', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+missing.csv
+
+# a directory's placeholder objects ('<dir>_$folder$') are not data files: as parquet a zero-byte file fails the scan
+statement ok
+COPY (SELECT * FROM (VALUES (8, 'h')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_marker_data/part-0.parquet';
+
+statement ok
+COPY (SELECT 1 AS x WHERE false) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_marker_data/sub_$folder$' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_marker_data/') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_marker/symlink.txt' (FORMAT csv, HEADER false);
+
+query II
+SELECT id, name FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_marker', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+8	h
+
+#---------------------------------------------------------------------------
+# only S3 paths are followed; the scheme is case-insensitive
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT replace('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', 's3://', 'S3://')) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_upper_scheme/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_upper_scheme', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2]
+
+statement ok
+COPY (SELECT unnest(['{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', '/etc/passwd'])) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_local/symlink.txt' (FORMAT csv, HEADER false);
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_local', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 2 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT 'file:///etc/passwd') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_file_scheme/symlink.txt' (FORMAT csv, HEADER false);
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_file_scheme', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+line 1 of manifest
+
+#---------------------------------------------------------------------------
+# lines that are not followed; the error names the line, not its text
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT 'http://169.254.169.254/latest/meta-data/' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_http/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_http', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT 'https://example.invalid/data.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_https/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_https', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT 'hf://datasets/a/b/c.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_hf/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_hf', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT '../sym_data/data1.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_relative/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_relative', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT 'data1.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_plain/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_plain', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is not an s3://, s3a:// or s3n:// path.*
+
+statement ok
+COPY (SELECT 's3:///etc/passwd' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_nobucket/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_nobucket', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' does not name a bucket and a key.*
+
+statement ok
+COPY (SELECT 's3://glue-test' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucketonly/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucketonly', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' does not name a bucket and a key.*
+
+statement ok
+COPY (SELECT 's3://attacker.invalid:80#/key' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucket/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucket', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' has a bucket name with a character S3 does not allow.*
+
+statement ok
+COPY (SELECT 's3://user@attacker.invalid/key' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucket_at/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bucket_at', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' has a bucket name with a character S3 does not allow.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/../sym_data/data1.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_dots/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_dots', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' has a '.' or '..' path segment.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/./data1.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_dot/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_dot', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' has a '.' or '..' path segment.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data\1.csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_backslash/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_backslash', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' holds a backslash.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/**' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_recursive/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_recursive', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' holds a recursive wildcard.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data[?].csv' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bracket_question/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_bracket_question', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' holds a '.' inside brackets.*
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv' || chr(1) || 'x' AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_control/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_control', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' holds a control character.*
+
+statement ok
+COPY (SELECT 's3://glue-test/' || repeat('a', 5000) AS line) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_long/symlink.txt' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x02');
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/bad_long', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+<REGEX>:.*line 1 of manifest '.*symlink.txt' is too long.*
+
+# '?' matches one character: S3 URL parameters in a line are part of a file name, never settings of the request
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data?.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_question/symlink.txt' (FORMAT csv, HEADER false, QUOTE '');
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_question', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4]
+
+statement ok
+SET s3_enable_deprecated_url_parameters = true;
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv?s3_endpoint=attacker.invalid') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_params/symlink.txt' (FORMAT csv, HEADER false, QUOTE '');
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_params', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+0
+
+statement ok
+RESET s3_enable_deprecated_url_parameters;
+
+# a file listed by two manifests, or twice, is read once
+statement ok
+COPY (SELECT unnest(['{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv']))
+TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_twice/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_twice', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+2
+
+# Windows line ends and spaces around a line are ignored
+statement ok
+COPY (SELECT '  {DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv  ' || chr(13)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_crlf/symlink.txt' (FORMAT csv, HEADER false, QUOTE '');
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_crlf', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+2
+
+# pruning: the manifests of a partition a filter leaves out are not read
+statement ok
+COPY (SELECT '/etc/passwd') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_pruned/part=bad/symlink.txt' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_pruned/part=good/symlink.txt' (FORMAT csv, HEADER false);
+
+query II
+SELECT id, part FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_pruned', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR', part: 'VARCHAR'}, partitions := [{part: 'good'}, {part: 'bad'}])
+WHERE part = 'good'
+ORDER BY id;
+----
+1	good
+2	good
+
+# two partitions may not list the same file
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_shared/part=a/symlink.txt' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT replace('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', 's3://', 's3a://')) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_shared/part=b/symlink.txt' (FORMAT csv, HEADER false);
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_shared', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR', part: 'VARCHAR'}, partitions := [{part: 'a'}, {part: 'b'}]);
+----
+<REGEX>:.*Two partitions of Hive table .* list the file .*
+
+# the same root with and without the input format in one query
+query II
+SELECT
+    (SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_twice', format := 'csv', input_format := 'symlink',
+        schema := {id: 'INTEGER', name: 'VARCHAR'})),
+    (SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_twice', format := 'csv',
+        schema := {line: 'VARCHAR'}));
+----
+2	2
+
+# a byte order mark before the first line is skipped
+statement ok
+COPY (SELECT chr(65279) || '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_bom/symlink.txt' (FORMAT csv, HEADER false, QUOTE '');
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_bom', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+2
+
+# the schemes s3:// and s3a:// name the same file
+statement ok
+COPY (SELECT unnest(['{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', replace('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv', 's3://', 's3a://')]))
+TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_alias/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+SELECT count(*) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_alias', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+2
+
+# a prepared statement follows a file that moved to another partition
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_moved/part=a/symlink.txt' (FORMAT csv, HEADER false);
+
+statement ok
+PREPARE moved AS SELECT DISTINCT part FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_moved', format := 'csv',
+    input_format := 'symlink', schema := {id: 'INTEGER', name: 'VARCHAR', part: 'VARCHAR'},
+    partitions := [{part: 'a'}, {part: 'b'}]);
+
+query I
+EXECUTE moved;
+----
+a
+
+statement ok
+COPY (SELECT '' WHERE false) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_moved/part=a/symlink.txt' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_moved/part=b/symlink.txt' (FORMAT csv, HEADER false);
+
+query I
+EXECUTE moved;
+----
+b
+
+# a location with a glob character can not be listed
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_[x]', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+can not be listed
+
+# a wildcard or directory line may not match a file with a '?' in its name
+statement ok
+COPY (SELECT 1) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_odd_data/a?b.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_odd_data/') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_odd/symlink.txt' (FORMAT csv, HEADER false);
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_odd', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER'});
+----
+lists a file with a '?' in its name
+
+# $path and late materialization see the data files
+query II
+SELECT id, "$path" LIKE '%sym_data/data%.csv' FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_glob', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'})
+WHERE "$path" LIKE '%data2%'
+ORDER BY id LIMIT 1;
+----
+3	true
+
+#---------------------------------------------------------------------------
+# the SerDe still decides the reader
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT * FROM (VALUES (10, 'p')) t(id, name)) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_parquet_data/part-0.parquet';
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_parquet_data/part-0.parquet') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_parquet/symlink.txt' (FORMAT csv, HEADER false);
+
+query II
+SELECT id, name FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_parquet', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+10	p
+
+#---------------------------------------------------------------------------
+# partitions: every file a partition's manifests list belongs to it, wherever the file is
+#---------------------------------------------------------------------------
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data1.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_part/part=amer/symlink.txt' (FORMAT csv, HEADER false);
+
+statement ok
+COPY (SELECT '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_data/data2.csv') TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_part/part=apac/symlink.txt' (FORMAT csv, HEADER false);
+
+# apac is registered with a doubled '/', which is collapsed as Hadoop does
+query III
+SELECT id, name, part FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_part', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR', part: 'VARCHAR'},
+    partitions := [{part: 'amer', location: NULL}, {part: 'apac', location: '{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_part//part=apac/'}])
+ORDER BY id;
+----
+1	a	amer
+2	b	amer
+3	c	apac
+4	d	apac
+
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_part', format := 'csv', input_format := 'symlink',
+    schema := {id: 'INTEGER', name: 'VARCHAR', part: 'VARCHAR'},
+    partitions := [{part: 'amer'}, {part: 'apac'}])
+WHERE part = 'apac';
+----
+[3, 4]
+
+#---------------------------------------------------------------------------
+# the input format is named as Glue stores it or by its short name; another one is an error
+#---------------------------------------------------------------------------
+query I
+SELECT list(id ORDER BY id) FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files', format := 'csv',
+    input_format := 'org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat', schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+[1, 2, 3, 4, 5]
+
+statement error
+SELECT * FROM hive_scan('{DEFAULT_S3_LOCATION}/{TEST_DIR}/sym_files', format := 'csv', input_format := 'text',
+    schema := {id: 'INTEGER', name: 'VARCHAR'});
+----
+hive_scan: unknown input_format 'text', the supported input format is 'symlink' (SymlinkTextInputFormat)

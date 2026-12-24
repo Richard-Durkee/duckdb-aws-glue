@@ -6,6 +6,8 @@
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/catalog/dependency_list.hpp"
 #include "duckdb/catalog/entry_scan_filters.hpp"
+#include "duckdb/catalog/similar_catalog_entry.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
@@ -24,7 +26,9 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 
 #include "core/glue_types.hpp"
+#include "core/hive_location.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -539,6 +543,31 @@ optional_ptr<CatalogEntry> GlueSchemaEntry::CreateTableInternal(CatalogTransacti
 	auto table = resolved_table_info ? *resolved_table_info : BuildTableInfo(context, base);
 	D_ASSERT(table.name == table_name);
 	D_ASSERT(table.schema_name == database_info.name);
+	// writes keep these current; a partitioned table keeps them per partition
+	auto has_statistics_parameter =
+	    table.parameters.count("numRows") || table.parameters.count("numFiles") || table.parameters.count("totalSize");
+	if (table.file_format == HiveFileFormat::PARQUET && table.partition_keys.empty() && !has_statistics_parameter) {
+		// CREATE TABLE AS has checked its location holds no data files; files a dropped table left would not be
+		// counted
+		auto is_ctas = resolved_table_info != nullptr;
+		auto location_empty = is_ctas;
+		if (!is_ctas) {
+			try {
+				location_empty = !HiveLocation::HasDataFiles(FileSystem::GetFileSystem(context), table.location);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				if (error.Type() == ExceptionType::INTERRUPT) {
+					error.Throw();
+				}
+				// e.g. no s3:ListBucket, or no bucket yet: the table is created without them
+				DUCKDB_LOG_WARNING(context, "Could not list the location '%s' of Hive table '%s.%s': %s",
+				                   table.location, table.schema_name, table.name, error.RawMessage());
+			}
+		}
+		if (location_empty) {
+			GlueBasicStatistics().WriteTo(table.parameters);
+		}
+	}
 	if (GlueAPI::CreateHiveTable(context, glue_catalog, table) == GlueCreateOutcome::ALREADY_EXISTED) {
 		// another client created the table since the lookup above: take its entry
 		auto raced = tables.GetEntry(context, lookup);
@@ -633,7 +662,7 @@ optional_ptr<CatalogEntry> GlueSchemaEntry::CreateView(CatalogTransaction transa
 		GlueColumn column;
 		auto aliased = i < info.aliases.size() && !info.aliases[i].GetIdentifierName().empty();
 		column.name = (aliased ? info.aliases[i] : info.names[i]).GetIdentifierName();
-		column.type = info.types[i].ToString();
+		column.type = GlueTypes::FromLogicalTypeForView(info.types[i]);
 		view.columns.push_back(std::move(column));
 	}
 	// re-fetch so the entry reflects what Glue stored
@@ -684,43 +713,8 @@ optional_ptr<CatalogEntry> GlueSchemaEntry::CreatePragmaFunction(CatalogTransact
 	throw BinderException("Glue databases do not support creating pragma functions");
 }
 
-optional_ptr<CatalogEntry> GlueSchemaEntry::CreateCollation(CatalogTransaction transaction, CreateCollationInfo &info) {
-	throw BinderException("Glue databases do not support creating collations");
-}
-
 optional_ptr<CatalogEntry> GlueSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
 	throw BinderException("Glue databases do not support creating types");
-}
-
-bool GlueSchemaEntry::IsAllowedHiveTypeChange(const LogicalType &from, const LogicalType &to) {
-	if (from == to) {
-		return true;
-	}
-	auto rank = [](LogicalTypeId id) -> int {
-		switch (id) {
-		case LogicalTypeId::TINYINT:
-			return 1;
-		case LogicalTypeId::SMALLINT:
-			return 2;
-		case LogicalTypeId::INTEGER:
-			return 3;
-		case LogicalTypeId::BIGINT:
-			return 4;
-		default:
-			return 0;
-		}
-	};
-	if (rank(from.id()) > 0 && rank(to.id()) > 0) {
-		return rank(to.id()) > rank(from.id());
-	}
-	if (from.id() == LogicalTypeId::FLOAT && to.id() == LogicalTypeId::DOUBLE) {
-		return true;
-	}
-	if (to.id() == LogicalTypeId::VARCHAR) {
-		// everything can be read as a string
-		return true;
-	}
-	return false;
 }
 
 //! The parameters GlueTableInfo::GetFormat() derives the table format from can not be set or reset: changing
@@ -875,6 +869,18 @@ void GlueSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 		                   [&](const GlueColumn &column) { return StringUtil::CIEquals(column.name, name); });
 	};
 
+	auto type = alter_table.alter_table_type;
+	switch (type) {
+	case AlterTableType::ADD_COLUMN:
+	case AlterTableType::REMOVE_COLUMN:
+	case AlterTableType::RENAME_COLUMN:
+	case AlterTableType::ALTER_COLUMN_TYPE:
+		current.ThrowIfAvroSchemaDefined("change the columns of");
+		break;
+	default:
+		break;
+	}
+
 	auto columns = current.columns;
 	switch (alter_table.alter_table_type) {
 	case AlterTableType::ADD_COLUMN: {
@@ -974,7 +980,7 @@ void GlueSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 		}
 
 		auto from = GlueTypes::ToLogicalType(column->type);
-		if (!IsAllowedHiveTypeChange(from, change.target_type)) {
+		if (!GlueTypes::IsAllowedHiveTypeChange(from, change.target_type)) {
 			throw CatalogException("Can not change column \"%s\" of table \"%s\" from %s to %s: existing parquet "
 			                       "files keep their types, only widening changes (e.g. INTEGER to BIGINT, FLOAT to "
 			                       "DOUBLE, anything to VARCHAR) are supported for Hive tables",
@@ -1051,6 +1057,7 @@ void GlueSchemaEntry::Scan(ClientContext &context, CatalogType type,
 	if (!CatalogTypeIsSupported(type)) {
 		return;
 	}
+	catalog.Cast<GlueCatalog>().TablePrefetch().PrefetchTables(context, name.GetIdentifierName());
 	tables.Scan(context, callback);
 }
 
@@ -1083,6 +1090,22 @@ void GlueSchemaEntry::Scan(ClientContext &context, SchemaScanInfo &info) {
 	if (entry) {
 		info.callback(*entry);
 	}
+}
+
+SimilarCatalogEntry GlueSchemaEntry::GetSimilarEntry(CatalogTransaction transaction,
+                                                     const EntryLookupInfo &lookup_info) {
+	SimilarCatalogEntry result;
+	if (!CatalogTypeIsSupported(lookup_info.GetCatalogType())) {
+		return result;
+	}
+	tables.ScanLoaded([&](CatalogEntry &entry) {
+		auto score = StringUtil::SimilarityRating(entry.name.GetIdentifierName(), lookup_info.GetEntryName());
+		if (score > result.score) {
+			result.score = score;
+			result.name = Identifier(entry.name.GetIdentifierName());
+		}
+	});
+	return result;
 }
 
 const GlueDatabaseInfo &GlueSchemaEntry::GetSchemaInfo(ClientContext &context) {

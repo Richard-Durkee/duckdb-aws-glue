@@ -1,22 +1,26 @@
 #include "api/glue_api_util.hpp"
 #include "api/glue_http_client.hpp"
+#include "api/glue_request_metrics.hpp"
 #include "catalog/glue_transaction.hpp"
+#include "core/hive_location.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
 #include <chrono>
+#include <functional>
 #include <thread>
 
 #include <aws/glue/model/BatchCreatePartitionRequest.h>
 #include <aws/glue/model/BatchDeletePartitionRequest.h>
 #include <aws/glue/model/BatchGetPartitionRequest.h>
-#include <aws/glue/model/CreatePartitionRequest.h>
-#include <aws/glue/model/DeletePartitionRequest.h>
+#include <aws/glue/model/BatchUpdatePartitionRequest.h>
 #include <aws/glue/model/GetPartitionRequest.h>
 #include <aws/glue/model/GetPartitionsRequest.h>
 #include <aws/glue/model/Segment.h>
@@ -29,7 +33,7 @@ void GlueAPI::SetPartitionLocation(ClientContext &context, GlueCatalog &catalog,
                                    const string &location) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdatePartition");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	auto &fetched = FetchedPartition(partition, database_name, table_name);
 	auto storage_descriptor = fetched.GetStorageDescriptor();
@@ -37,7 +41,10 @@ void GlueAPI::SetPartitionLocation(ClientContext &context, GlueCatalog &catalog,
 	Aws::Glue::Model::PartitionInput input;
 	input.SetValues(fetched.GetValues());
 	input.SetStorageDescriptor(storage_descriptor);
-	input.SetParameters(fetched.GetParameters());
+	// the statistics count the files at the old location
+	auto parameters = ToStdMap(fetched.GetParameters());
+	GlueBasicStatistics::RemoveFrom(parameters);
+	input.SetParameters(ToAwsMap(parameters));
 	Aws::Glue::Model::UpdatePartitionRequest request;
 	SetCatalogId(request, catalog);
 	request.SetDatabaseName(database_name);
@@ -52,19 +59,9 @@ void GlueAPI::SetPartitionLocation(ClientContext &context, GlueCatalog &catalog,
 }
 
 bool GlueAPI::GetPartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                           const string &table_name, const vector<string> &values, GluePartitionInfo &result) {
-	GluePartitionDetails details;
-	if (!GetPartition(context, catalog, database_name, table_name, values, details)) {
-		return false;
-	}
-	result = std::move(static_cast<GluePartitionInfo &>(details));
-	return true;
-}
-
-bool GlueAPI::GetPartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                            const string &table_name, const vector<string> &values, GluePartitionDetails &result,
                            string *raw_json) {
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	Aws::Glue::Model::GetPartitionRequest request;
 	SetCatalogId(request, catalog);
@@ -98,64 +95,6 @@ bool GlueAPI::GetPartition(ClientContext &context, GlueCatalog &catalog, const s
 	return true;
 }
 
-bool GlueAPI::CreatePartition(ClientContext &context, GlueCatalog &catalog, const GlueTableInfo &table,
-                              const GluePartitionInput &partition, bool if_not_exists) {
-	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
-	CheckWritable(catalog, "CreatePartition");
-	GlueHttpClientContextScope http_scope(context);
-	auto client = GetClient(context, catalog);
-	auto &database_name = table.schema_name;
-	auto &table_name = table.name;
-
-	// A partition carries its own StorageDescriptor: the table's, with the partition's location
-	auto descriptor = FetchedTable(table).GetStorageDescriptor();
-	descriptor.SetLocation(partition.location);
-
-	Aws::Glue::Model::PartitionInput input;
-	input.SetValues(ToAwsValues(partition.values));
-	input.SetStorageDescriptor(descriptor);
-	Aws::Glue::Model::CreatePartitionRequest request;
-	SetCatalogId(request, catalog);
-	request.SetDatabaseName(database_name);
-	request.SetTableName(table_name);
-	request.SetPartitionInput(input);
-	auto outcome = client->CreatePartition(request);
-	if (!outcome.IsSuccess()) {
-		if (IsAlreadyExists(outcome)) {
-			if (if_not_exists) {
-				return false;
-			}
-			throw CatalogException("Partition [%s] already exists in Glue table '%s.%s'",
-			                       PartitionValuesToString(partition.values), database_name, table_name);
-		}
-		ThrowGlueError(outcome, StringUtil::Format("CreatePartition '%s.%s' [%s]", database_name, table_name,
-		                                           PartitionValuesToString(partition.values)));
-	}
-	return true;
-}
-
-bool GlueAPI::DeletePartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                              const string &table_name, const vector<string> &values) {
-	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
-	CheckWritable(catalog, "DeletePartition");
-	GlueHttpClientContextScope http_scope(context);
-	auto client = GetClient(context, catalog);
-	Aws::Glue::Model::DeletePartitionRequest request;
-	SetCatalogId(request, catalog);
-	request.SetDatabaseName(database_name);
-	request.SetTableName(table_name);
-	request.SetPartitionValues(ToAwsValues(values));
-	auto outcome = client->DeletePartition(request);
-	if (!outcome.IsSuccess()) {
-		if (IsEntityNotFound(outcome)) {
-			return false;
-		}
-		ThrowGlueError(outcome, StringUtil::Format("DeletePartition '%s.%s' [%s]", database_name, table_name,
-		                                           PartitionValuesToString(values)));
-	}
-	return true;
-}
-
 //! Errors of single partitions in a BatchCreatePartition or BatchDeletePartition response that may pass when the
 //! partition is sent again
 static bool IsTransientPartitionError(const string &code) {
@@ -182,15 +121,11 @@ static vector<string> ToStdValues(const Aws::Vector<Aws::String> &values) {
 	return result;
 }
 
-map<vector<string>, string> GlueAPI::PartitionLocations(ClientContext &context, GlueCatalog &catalog,
-                                                        const string &database_name, const string &table_name,
-                                                        const vector<vector<string>> &partitions) {
-	map<vector<string>, string> existing;
-	if (partitions.empty()) {
-		return existing;
-	}
-	GlueHttpClientContextScope http_scope(context);
-	auto client = GetClient(context, catalog);
+//! The partitions among 'partitions' that exist (BatchGetPartition)
+static vector<Aws::Glue::Model::Partition> BatchGetPartitions(Aws::Glue::GlueClient &client, GlueCatalog &catalog,
+                                                              const string &database_name, const string &table_name,
+                                                              const vector<vector<string>> &partitions) {
+	vector<Aws::Glue::Model::Partition> existing;
 	// BatchGetPartition takes at most 1000 partitions per call, and may leave some unprocessed when throttled. Only
 	// calls that process none count as failed attempts.
 	constexpr idx_t BATCH_SIZE = 1000;
@@ -210,13 +145,12 @@ map<vector<string>, string> GlueAPI::PartitionLocations(ClientContext &context, 
 			request.SetDatabaseName(database_name);
 			request.SetTableName(table_name);
 			request.SetPartitionsToGet(keys);
-			auto outcome = client->BatchGetPartition(request);
+			auto outcome = client.BatchGetPartition(request);
 			if (!outcome.IsSuccess()) {
 				ThrowGlueError(outcome, StringUtil::Format("BatchGetPartition '%s.%s'", database_name, table_name));
 			}
 			for (auto &partition : outcome.GetResult().GetPartitions()) {
-				existing.emplace(ToStdValues(partition.GetValues()),
-				                 ToStdString(partition.GetStorageDescriptor().GetLocation()));
+				existing.push_back(partition);
 			}
 			auto unprocessed = outcome.GetResult().GetUnprocessedKeys();
 			attempt = unprocessed.size() < keys.size() ? 0 : attempt + 1;
@@ -224,6 +158,131 @@ map<vector<string>, string> GlueAPI::PartitionLocations(ClientContext &context, 
 		}
 	}
 	return existing;
+}
+
+map<vector<string>, string> GlueAPI::PartitionLocations(ClientContext &context, GlueCatalog &catalog,
+                                                        const string &database_name, const string &table_name,
+                                                        const vector<vector<string>> &partitions) {
+	map<vector<string>, string> existing;
+	if (partitions.empty()) {
+		return existing;
+	}
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	for (auto &partition : BatchGetPartitions(*client, catalog, database_name, table_name, partitions)) {
+		existing.emplace(ToStdValues(partition.GetValues()),
+		                 ToStdString(partition.GetStorageDescriptor().GetLocation()));
+	}
+	return existing;
+}
+
+//! Rewrite the parameters of those of 'partitions' that exist and that 'modify' changes (BatchUpdatePartition, which
+//! replaces the whole partition: everything else is sent back as fetched)
+static void UpdatePartitionParameters(
+    Aws::Glue::GlueClient &client, GlueCatalog &catalog, const string &database_name, const string &table_name,
+    const vector<vector<string>> &partitions,
+    const std::function<bool(const Aws::Glue::Model::Partition &, unordered_map<string, string> &)> &modify) {
+	Aws::Vector<Aws::Glue::Model::BatchUpdatePartitionRequestEntry> updates;
+	for (auto &partition : BatchGetPartitions(client, catalog, database_name, table_name, partitions)) {
+		auto parameters = ToStdMap(partition.GetParameters());
+		if (!modify(partition, parameters)) {
+			continue;
+		}
+		Aws::Glue::Model::PartitionInput update;
+		update.SetValues(partition.GetValues());
+		update.SetStorageDescriptor(partition.GetStorageDescriptor());
+		update.SetParameters(ToAwsMap(parameters));
+		if (partition.LastAccessTimeHasBeenSet()) {
+			update.SetLastAccessTime(partition.GetLastAccessTime());
+		}
+		if (partition.LastAnalyzedTimeHasBeenSet()) {
+			update.SetLastAnalyzedTime(partition.GetLastAnalyzedTime());
+		}
+		Aws::Glue::Model::BatchUpdatePartitionRequestEntry entry;
+		entry.SetPartitionValueList(partition.GetValues());
+		entry.SetPartitionInput(std::move(update));
+		updates.push_back(std::move(entry));
+	}
+
+	// BatchUpdatePartition accepts at most 100 partitions per call
+	constexpr idx_t BATCH_SIZE = 100;
+	for (idx_t offset = 0; offset < updates.size(); offset += BATCH_SIZE) {
+		auto end = MinValue<idx_t>(offset + BATCH_SIZE, updates.size());
+		Aws::Glue::Model::BatchUpdatePartitionRequest request;
+		SetCatalogId(request, catalog);
+		request.SetDatabaseName(database_name);
+		request.SetTableName(table_name);
+		request.SetEntries(Aws::Vector<Aws::Glue::Model::BatchUpdatePartitionRequestEntry>(
+		    updates.begin() + NumericCast<int64_t>(offset), updates.begin() + NumericCast<int64_t>(end)));
+		auto outcome = client.BatchUpdatePartition(request);
+		if (!outcome.IsSuccess()) {
+			ThrowGlueError(outcome, StringUtil::Format("BatchUpdatePartition '%s.%s'", database_name, table_name));
+		}
+		for (auto &error : outcome.GetResult().GetErrors()) {
+			throw IOException("Glue BatchUpdatePartition '%s.%s' failed for partition [%s]: %s: %s", database_name,
+			                  table_name, PartitionValuesToString(ToStdValues(error.GetPartitionValueList())),
+			                  ToStdString(error.GetErrorDetail().GetErrorCode()),
+			                  ToStdString(error.GetErrorDetail().GetErrorMessage()));
+		}
+	}
+}
+
+void GlueAPI::AddPartitionStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                     const string &table_name, const vector<GluePartitionStatistics> &partitions) {
+	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
+	CheckWritable(catalog, "BatchUpdatePartition");
+	map<vector<string>, reference<const GluePartitionStatistics>> written;
+	vector<vector<string>> values;
+	for (auto &partition : partitions) {
+		if (written.emplace(partition.values, partition).second) {
+			values.push_back(partition.values);
+		}
+	}
+	if (values.empty()) {
+		return;
+	}
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	UpdatePartitionParameters(
+	    *client, catalog, database_name, table_name, values,
+	    [&](const Aws::Glue::Model::Partition &partition, unordered_map<string, string> &parameters) {
+		    auto entry = written.find(ToStdValues(partition.GetValues()));
+		    if (entry == written.end()) {
+			    return false;
+		    }
+		    auto &input = entry->second.get();
+		    // files written to another directory than the partition's are not its files
+		    auto location = ToStdString(partition.GetStorageDescriptor().GetLocation());
+		    if (!input.statistics || ComparableLocation(location) != ComparableLocation(input.location)) {
+			    return GlueBasicStatistics::RemoveFrom(parameters);
+		    }
+		    GlueBasicStatistics statistics;
+		    if (!input.created && !GlueBasicStatistics::TryRead(parameters, statistics)) {
+			    // unknown statistics stay unknown
+			    return false;
+		    }
+		    if (!statistics.TryAdd(*input.statistics)) {
+			    // a count past 64 bits is not one
+			    return GlueBasicStatistics::RemoveFrom(parameters);
+		    }
+		    statistics.WriteTo(parameters);
+		    return true;
+	    });
+}
+
+void GlueAPI::RemovePartitionStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                        const string &table_name, const vector<vector<string>> &partitions) {
+	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
+	CheckWritable(catalog, "BatchUpdatePartition");
+	if (partitions.empty()) {
+		return;
+	}
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	UpdatePartitionParameters(*client, catalog, database_name, table_name, partitions,
+	                          [&](const Aws::Glue::Model::Partition &, unordered_map<string, string> &parameters) {
+		                          return GlueBasicStatistics::RemoveFrom(parameters);
+	                          });
 }
 
 set<vector<string>> GlueAPI::ExistingPartitions(ClientContext &context, GlueCatalog &catalog,
@@ -236,14 +295,16 @@ set<vector<string>> GlueAPI::ExistingPartitions(ClientContext &context, GlueCata
 	return existing;
 }
 
-void GlueAPI::BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                                    const string &table_name, const vector<vector<string>> &partitions) {
+set<vector<string>> GlueAPI::BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog,
+                                                   const string &database_name, const string &table_name,
+                                                   const vector<vector<string>> &partitions) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "BatchDeletePartition");
+	set<vector<string>> not_found;
 	if (partitions.empty()) {
-		return;
+		return not_found;
 	}
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	// BatchDeletePartition accepts at most 25 partitions per call. As for BatchCreatePartition, the SDK retries a
 	// failed request, not the single partitions a successful response refuses, so those are sent again here when the
@@ -272,6 +333,7 @@ void GlueAPI::BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog
 				auto values = ToStdValues(error.GetPartitionValues());
 				auto code = ToStdString(error.GetErrorDetail().GetErrorCode());
 				if (code == "EntityNotFoundException") {
+					not_found.insert(std::move(values));
 					continue;
 				}
 				if (!IsTransientPartitionError(code) || attempt + 1 == MAX_ATTEMPTS) {
@@ -283,6 +345,7 @@ void GlueAPI::BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog
 			}
 		}
 	}
+	return not_found;
 }
 
 string GlueAPI::RenamePartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
@@ -290,7 +353,7 @@ string GlueAPI::RenamePartition(ClientContext &context, GlueCatalog &catalog, co
                                 const vector<string> &new_values) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdatePartition");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	auto &fetched = FetchedPartition(partition, database_name, table_name);
 
@@ -320,78 +383,206 @@ static constexpr idx_t GLUE_DEFAULT_PARTITION_SEGMENTS = 8;
 //! The maximum Glue accepts for Segment::TotalSegments
 static constexpr idx_t GLUE_MAX_PARTITION_SEGMENTS = 10;
 
-//! One chain of GetPartitions requests: pages through the partitions of segment 'segment_number' (the whole table
-//! when 'total_segments' is 1) and appends them to 'result'
-static void FetchPartitionSegment(Aws::Glue::GlueClient &client, const GlueCatalog &catalog,
-                                  const string &database_name, const string &table_name, int segment_number,
-                                  int total_segments, vector<GluePartitionInfo> &result) {
-	Aws::String next_token;
-	do {
-		Aws::Glue::Model::GetPartitionsRequest request;
-		SetCatalogId(request, catalog);
-		request.SetDatabaseName(database_name);
-		request.SetTableName(table_name);
-		request.SetMaxResults(GLUE_PARTITIONS_PAGE_SIZE);
-		if (total_segments > 1) {
-			Aws::Glue::Model::Segment segment;
-			segment.SetSegmentNumber(segment_number);
-			segment.SetTotalSegments(total_segments);
-			request.SetSegment(segment);
+//! One GetPartitions request for segment 'segment_number' of a table (the whole table when 'total_segments' is 1):
+//! appends the page at 'next_token' to 'result' and returns the token of the next page, empty after the last one
+static Aws::String FetchPartitionPage(Aws::Glue::GlueClient &client, const GlueCatalog &catalog,
+                                      const string &database_name, const string &table_name, const string &expression,
+                                      int segment_number, int total_segments, const Aws::String &next_token,
+                                      string &rejected_reason, vector<GluePartitionInfo> &result) {
+	Aws::Glue::Model::GetPartitionsRequest request;
+	SetCatalogId(request, catalog);
+	request.SetDatabaseName(database_name);
+	request.SetTableName(table_name);
+	request.SetMaxResults(GLUE_PARTITIONS_PAGE_SIZE);
+	if (total_segments > 1) {
+		Aws::Glue::Model::Segment segment;
+		segment.SetSegmentNumber(segment_number);
+		segment.SetTotalSegments(total_segments);
+		request.SetSegment(segment);
+	}
+	if (!expression.empty()) {
+		request.SetExpression(expression);
+	}
+	if (!next_token.empty()) {
+		request.SetNextToken(next_token);
+	}
+	auto outcome = client.GetPartitions(request);
+	if (!outcome.IsSuccess()) {
+		auto error_type = outcome.GetError().GetErrorType();
+		// InvalidInput: Glue cannot parse the expression. InvalidState: a partition holds a value that does not match
+		// the key's type, such as 'abc' on an int key, so Glue cannot compare it. Neither one is a failed request:
+		// the caller fetches the table again without the expression
+		if (!expression.empty() && (error_type == Aws::Glue::GlueErrors::INVALID_INPUT ||
+		                            error_type == Aws::Glue::GlueErrors::INVALID_STATE)) {
+			rejected_reason = StringUtil::Format("%s (%s)", ToStdString(outcome.GetError().GetMessage()),
+			                                     ToStdString(outcome.GetError().GetExceptionName()));
+			return Aws::String();
 		}
-		if (!next_token.empty()) {
-			request.SetNextToken(next_token);
+		ThrowGlueError(outcome, StringUtil::Format("GetPartitions '%s.%s'%s", database_name, table_name,
+		                                           expression.empty() ? "" : " (" + expression + ")"));
+	}
+	auto &partitions = outcome.GetResult();
+	for (auto &partition : partitions.GetPartitions()) {
+		GluePartitionInfo info;
+		for (auto &value : partition.GetValues()) {
+			info.values.push_back(ToStdString(value));
 		}
-		auto outcome = client.GetPartitions(request);
-		if (!outcome.IsSuccess()) {
-			ThrowGlueError(outcome, StringUtil::Format("GetPartitions '%s.%s'", database_name, table_name));
-		}
-		auto &partitions = outcome.GetResult();
-		for (auto &partition : partitions.GetPartitions()) {
-			GluePartitionInfo info;
-			for (auto &value : partition.GetValues()) {
-				info.values.push_back(ToStdString(value));
-			}
-			auto &storage_descriptor = partition.GetStorageDescriptor();
-			info.location = ToStdString(storage_descriptor.GetLocation());
-			info.input_format = ToStdString(storage_descriptor.GetInputFormat());
-			info.serde_library = ToStdString(storage_descriptor.GetSerdeInfo().GetSerializationLibrary());
-			info.serde_parameters = ToStdMap(storage_descriptor.GetSerdeInfo().GetParameters());
-			info.partition_columns = ToColumns(storage_descriptor.GetColumns());
-			result.push_back(std::move(info));
-		}
-		next_token = partitions.GetNextToken();
-	} while (!next_token.empty());
+		auto &storage_descriptor = partition.GetStorageDescriptor();
+		info.location = ToStdString(storage_descriptor.GetLocation());
+		info.input_format = ToStdString(storage_descriptor.GetInputFormat());
+		info.serde_library = ToStdString(storage_descriptor.GetSerdeInfo().GetSerializationLibrary());
+		info.serde_parameters = ToStdMap(storage_descriptor.GetSerdeInfo().GetParameters());
+		info.partition_columns = ToColumns(storage_descriptor.GetColumns());
+		result.push_back(std::move(info));
+	}
+	return partitions.GetNextToken();
 }
 
+namespace {
+
+//! The partitions of one segment of a table
+struct PartitionSegment {
+	PartitionSegment(GluePartitionLoad &table, int number) : table(table), number(number) {
+	}
+
+	GluePartitionLoad &table;
+	int number;
+	vector<GluePartitionInfo> partitions;
+	//! Set once the last page was fetched
+	bool complete = false;
+};
+
+//! What the tasks of one TaskExecutor share
+struct PartitionFetchState {
+	PartitionFetchState(Aws::Glue::GlueClient &client, const GlueCatalog &catalog, int total_segments,
+	                    string injected_error)
+	    : client(client), catalog(catalog), total_segments(total_segments), injected_error(std::move(injected_error)) {
+	}
+
+	Aws::Glue::GlueClient &client;
+	const GlueCatalog &catalog;
+	int total_segments;
+	//! glue_debug_fail_partition_loads: the AWS error each request fails with before it is sent, or empty
+	string injected_error;
+	//! Guards the error and throttled fields of the tables
+	mutex lock;
+};
+
+//! Pages through one segment. A failed request throws, which makes the executor drop the tasks that have not started;
+//! a task already paging stops before its next request, leaving its segment incomplete.
 class FetchPartitionSegmentTask : public BaseExecutorTask {
 public:
-	FetchPartitionSegmentTask(TaskExecutor &executor, ClientContext &context, Aws::Glue::GlueClient &client,
-	                          const GlueCatalog &catalog, const string &database_name, const string &table_name,
-	                          int segment_number, int total_segments, vector<GluePartitionInfo> &result)
-	    : BaseExecutorTask(executor), context(context), client(client), catalog(catalog), database_name(database_name),
-	      table_name(table_name), segment_number(segment_number), total_segments(total_segments), result(result) {
+	FetchPartitionSegmentTask(TaskExecutor &executor, ClientContext &context, PartitionFetchState &state,
+	                          PartitionSegment &segment)
+	    : BaseExecutorTask(executor), context(context), state(state), segment(segment) {
 	}
 
 	void ExecuteTask() override {
 		// thread local: without it a worker's requests use the database level HTTP settings and stay out of this
 		// connection's HTTP log
 		GlueHttpClientContextScope http_scope(context);
-		FetchPartitionSegment(client, catalog, database_name, table_name, segment_number, total_segments, result);
+		Aws::String next_token;
+		do {
+			if (executor.HasError()) {
+				return;
+			}
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			string rejected_reason;
+			try {
+				next_token = FetchPage(next_token, rejected_reason);
+			} catch (GlueException &ex) {
+				lock_guard<mutex> guard(state.lock);
+				if (!segment.table.error.HasError()) {
+					segment.table.error = ErrorData(ex);
+					segment.table.throttled = ex.throttled;
+				}
+				throw;
+			}
+			if (!rejected_reason.empty()) {
+				// not a failed request: the table is fetched again without the expression. Only the reason is
+				// logged, by the first segment to be refused, so the table carries the plain fact
+				lock_guard<mutex> guard(state.lock);
+				if (!segment.table.expression_rejected) {
+					segment.table.expression_rejected = true;
+					DUCKDB_LOG_WARNING(context, "Glue refused the partition filter '%s' of '%s.%s': %s",
+					                   segment.table.expression, segment.table.database_name, segment.table.table_name,
+					                   rejected_reason);
+				}
+				return;
+			}
+		} while (!next_token.empty());
+		segment.complete = true;
 	}
 	string TaskType() const override {
 		return "FetchPartitionSegmentTask";
 	}
 
 private:
+	Aws::String FetchPage(const Aws::String &next_token, string &rejected_reason) {
+		if (!state.injected_error.empty()) {
+			throw GlueException(StringUtil::Format("Glue GetPartitions '%s.%s' failed: injected by "
+			                                       "glue_debug_fail_partition_loads (%s)",
+			                                       segment.table.database_name, segment.table.table_name,
+			                                       state.injected_error),
+			                    false, state.injected_error == "ThrottlingException");
+		}
+		return FetchPartitionPage(state.client, state.catalog, segment.table.database_name, segment.table.table_name,
+		                          segment.table.expression, segment.number, state.total_segments, next_token,
+		                          rejected_reason, segment.partitions);
+	}
+
+private:
 	ClientContext &context;
-	Aws::Glue::GlueClient &client;
-	const GlueCatalog &catalog;
-	const string &database_name;
-	const string &table_name;
-	int segment_number;
-	int total_segments;
-	vector<GluePartitionInfo> &result;
+	PartitionFetchState &state;
+	PartitionSegment &segment;
 };
+
+} // namespace
+
+//! Runs the segments as tasks on DuckDB's async threads, a single one on this thread; the first error is returned
+static ErrorData FetchPartitionSegments(ClientContext &context, PartitionFetchState &state,
+                                        vector<unique_ptr<PartitionSegment>> &segments) {
+	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
+	if (segments.size() == 1) {
+		// one request chain: paged on this thread, as no other request could run meanwhile
+		FetchPartitionSegmentTask task(executor, context, state, *segments[0]);
+		try {
+			task.ExecuteTask();
+		} catch (std::exception &ex) {
+			return ErrorData(ex);
+		}
+		return ErrorData();
+	}
+	vector<unique_ptr<BaseExecutorTask>> tasks;
+	for (auto &segment : segments) {
+		tasks.push_back(make_uniq<FetchPartitionSegmentTask>(executor, context, state, *segment));
+	}
+	try {
+		executor.ScheduleTasks(std::move(tasks));
+		executor.WorkOnTasks();
+	} catch (std::exception &ex) {
+		return ErrorData(ex);
+	}
+	return ErrorData();
+}
+
+//! The partitions of a table's segments, in segment order. A Glue compatible server that ignores Segment answers every
+//! segment with the whole table: the values identify a partition, so one seen already is dropped
+static vector<GluePartitionInfo> MergeSegments(vector<reference<PartitionSegment>> &segments) {
+	vector<GluePartitionInfo> result;
+	unordered_set<string> seen;
+	for (auto &segment : segments) {
+		for (auto &partition : segment.get().partitions) {
+			if (segments.size() > 1 && !seen.insert(StringUtil::Join(partition.values, "\x1f")).second) {
+				continue;
+			}
+			result.push_back(std::move(partition));
+		}
+	}
+	return result;
+}
 
 //! The number of GetPartitions requests to run at the same time: the setting when it is given, otherwise one request
 //! against a server given with ENDPOINT (moto ignores Segment and answers every segment with the whole table) and
@@ -411,39 +602,82 @@ static int GetPartitionSegmentCount(ClientContext &context, const GlueCatalog &c
 	return static_cast<int>(segments);
 }
 
-vector<GluePartitionInfo> GlueAPI::GetPartitions(ClientContext &context, GlueCatalog &catalog,
-                                                 const string &database_name, const string &table_name) {
-	GlueHttpClientContextScope http_scope(context);
-	auto client = GetClient(context, catalog);
+//! glue_debug_fail_partition_loads
+static string DebugFailPartitionLoads(ClientContext &context) {
+	Value setting;
+	if (context.TryGetCurrentSetting("glue_debug_fail_partition_loads", setting) && !setting.IsNull()) {
+		return setting.ToString();
+	}
+	return string();
+}
+
+//! Fills in the partitions of the tables whose requests all succeeded; returns the first error, an interrupt is thrown
+static ErrorData FetchPartitionsOfTables(ClientContext &context, GlueCatalog &catalog,
+                                         vector<GluePartitionLoad> &tables, string injected_error) {
+	if (tables.empty()) {
+		return ErrorData();
+	}
+	GlueCallScope call_scope(context);
+	auto client = GlueAPI::GetClient(context, catalog);
 	auto total_segments = GetPartitionSegmentCount(context, catalog);
-	vector<vector<GluePartitionInfo>> segment_results(NumericCast<idx_t>(total_segments));
-
-	if (total_segments == 1) {
-		FetchPartitionSegment(*client, catalog, database_name, table_name, 0, 1, segment_results[0]);
-	} else {
-		// the segments do not overlap, so their requests can run at the same time
-		TaskExecutor executor(context, TaskSchedulerType::ASYNC);
+	PartitionFetchState state(*client, catalog, total_segments, std::move(injected_error));
+	vector<unique_ptr<PartitionSegment>> segments;
+	for (auto &table : tables) {
 		for (int segment = 0; segment < total_segments; segment++) {
-			executor.ScheduleTask(make_uniq<FetchPartitionSegmentTask>(
-			    executor, context, *client, catalog, database_name, table_name, segment, total_segments,
-			    segment_results[NumericCast<idx_t>(segment)]));
+			segments.push_back(make_uniq<PartitionSegment>(table, segment));
 		}
-		executor.WorkOnTasks();
 	}
+	// a failed request is kept on its table; the executor's error is the same one
+	auto error = FetchPartitionSegments(context, state, segments);
+	if (error.HasError() && error.Type() == ExceptionType::INTERRUPT) {
+		error.Throw();
+	}
+	auto segments_per_table = NumericCast<idx_t>(total_segments);
+	for (idx_t table_index = 0; table_index < tables.size(); table_index++) {
+		vector<reference<PartitionSegment>> table_segments;
+		bool complete = true;
+		for (idx_t segment = 0; segment < segments_per_table; segment++) {
+			auto &table_segment = *segments[table_index * segments_per_table + segment];
+			complete = complete && table_segment.complete;
+			table_segments.push_back(table_segment);
+		}
+		if (complete) {
+			tables[table_index].partitions =
+			    make_shared_ptr<const vector<GluePartitionInfo>>(MergeSegments(table_segments));
+		}
+	}
+	return error;
+}
 
-	vector<GluePartitionInfo> result;
-	unordered_set<string> seen;
-	for (auto &segment_result : segment_results) {
-		for (auto &partition : segment_result) {
-			// A Glue compatible server that ignores Segment answers every segment with the whole table: the values
-			// identify the partition, so what was seen already is dropped here
-			if (total_segments > 1 && !seen.insert(StringUtil::Join(partition.values, "\x1f")).second) {
-				continue;
-			}
-			result.push_back(std::move(partition));
+void GlueAPI::GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog, vector<GluePartitionLoad> &tables) {
+	FetchPartitionsOfTables(context, catalog, tables, DebugFailPartitionLoads(context));
+}
+
+vector<GluePartitionInfo> GlueAPI::GetPartitions(ClientContext &context, GlueCatalog &catalog,
+                                                 const string &database_name, const string &table_name,
+                                                 const string &expression, optional_ptr<bool> expression_rejected) {
+	vector<GluePartitionLoad> tables(1);
+	auto &table = tables[0];
+	table.database_name = database_name;
+	table.table_name = table_name;
+	table.expression = expression;
+	auto error = FetchPartitionsOfTables(context, catalog, tables, string());
+	if (!table.partitions) {
+		// before the errors: a refusal is not one of them, and another request of the table may have failed too
+		if (table.expression_rejected && expression_rejected) {
+			*expression_rejected = true;
+			return vector<GluePartitionInfo>();
 		}
+		if (table.expression_rejected) {
+			throw InvalidInputException("Glue GetPartitions '%s.%s' refused the expression '%s'", database_name,
+			                            table_name, expression);
+		}
+		if (table.error.HasError()) {
+			table.error.Throw();
+		}
+		error.Throw();
 	}
-	return result;
+	return *table.partitions;
 }
 
 //! glue_debug_fail_partition_registration, '<error code>:<index>': the partition at 'index' of a registration and
@@ -496,7 +730,7 @@ vector<GluePartitionInput> GlueAPI::BatchCreatePartitions(ClientContext &context
 	if (partitions.empty()) {
 		return already_existing;
 	}
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	auto injected = InjectedPartitionFailure::FromSettings(context);
 	auto &database_name = table.schema_name;

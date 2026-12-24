@@ -1,11 +1,13 @@
 #pragma once
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 
 #include "core/glue_info.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/map.hpp"
 #include "duckdb/common/set.hpp"
@@ -26,10 +28,30 @@ class Value;
 
 class GlueException : public IOException {
 public:
-	GlueException(const string &message, bool access_denied) : IOException(message), access_denied(access_denied) {
+	GlueException(const string &message, bool access_denied, bool throttled = false)
+	    : IOException(message), access_denied(access_denied), throttled(throttled) {
 	}
 
 	bool access_denied;
+	//! Glue refused the request for the request rate (the SDK's throttling errors)
+	bool throttled;
+};
+
+//! One table of GlueAPI::GetPartitionsOfTables
+struct GluePartitionLoad {
+	string database_name;
+	string table_name;
+	//! Null unless every request for the table's partitions succeeded
+	shared_ptr<const vector<GluePartitionInfo>> partitions;
+	//! The error of the table's first failed request. Unset with no partitions when another table failed first
+	ErrorData error;
+	//! Whether Glue refused that request for the request rate
+	bool throttled = false;
+	//! Whether Glue refused the expression itself, rather than the request failing. The partitions are then
+	//! fetched without it, since the filters are applied to the partition values anyway
+	bool expression_rejected = false;
+	//! Glue's partition filter syntax: with one, only the partitions it matches are fetched
+	string expression;
 };
 
 //! How a create call ended: the object exists afterwards either way, another client may have created it first
@@ -54,6 +76,9 @@ public:
 	static vector<GlueTableInfo> GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
 	                                       bool single_page = false, optional_ptr<bool> has_more = nullptr,
 	                                       bool throw_if_denied = false);
+	//! GetTables of several databases, 'parallelism' at a time; a database whose listing failed is not 'fetched'
+	static vector<GlueDatabaseTables> GetTablesOfDatabases(ClientContext &context, GlueCatalog &catalog,
+	                                                       const vector<string> &database_names, idx_t parallelism);
 	//! Returns false if the database holds no tables (or views), otherwise true with the name of one of them
 	static bool GetAnyTableName(ClientContext &context, GlueCatalog &catalog, const string &database_name,
 	                            string &table_name);
@@ -94,6 +119,14 @@ public:
 	//! Move the table (StorageDescriptor.Location); existing partitions keep their own locations
 	static void SetTableLocation(ClientContext &context, GlueCatalog &catalog, const GlueTableInfo &bound,
 	                             const string &location);
+	//! Add 'statistics' to the numRows, numFiles and totalSize parameters of the table, as Glue has them now. A table
+	//! without all three set to a count keeps them as they are. When every attempt loses to another client's update,
+	//! the three are removed instead: a count that misses these files must not stay.
+	static void AddTableStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+	                               const string &table_name, const GlueBasicStatistics &statistics);
+	//! Remove numRows, numFiles and totalSize from the table (UpdateTable, retried on another client's update)
+	static void RemoveTableStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+	                                  const string &table_name);
 	//! Change the table parameters (Hive's TBLPROPERTIES): the 'set' entries are added or overwritten and the 'unset'
 	//! keys removed, the other parameters and the rest of the Glue definition stay as they are. The parameters the
 	//! table format is derived from (GlueTableFormat::IsParameter) are refused.
@@ -104,26 +137,16 @@ public:
 	static void SetPartitionLocation(ClientContext &context, GlueCatalog &catalog, const string &database_name,
 	                                 const string &table_name, const GluePartitionDetails &partition,
 	                                 const string &location);
-	//! Fetch a single partition by its values, returns false if it does not exist
-	static bool GetPartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-	                         const string &table_name, const vector<string> &values, GluePartitionInfo &result);
-	//! GetPartition with the partition's storage descriptor and parameters, and the Partition itself in
-	//! 'result.fetched'. 'raw_json' (optional) receives the Glue Partition object of the response as JSON.
+	//! Fetch a single partition by its values, returns false if it does not exist. 'result.fetched' holds the Partition
+	//! itself; 'raw_json' (optional) receives the Glue Partition object of the response as JSON.
 	static bool GetPartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
 	                         const string &table_name, const vector<string> &values, GluePartitionDetails &result,
 	                         string *raw_json = nullptr);
-	//! Register one partition of a Hive table; its StorageDescriptor is the one of 'table', as fetched, with the
-	//! partition's location. Returns false if it already exists and 'if_not_exists' is set, throws a
-	//! CatalogException if it already exists otherwise.
-	static bool CreatePartition(ClientContext &context, GlueCatalog &catalog, const GlueTableInfo &table,
-	                            const GluePartitionInput &partition, bool if_not_exists);
-	//! Unregister a partition (the data files are left in place), returns false if it does not exist
-	static bool DeletePartition(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-	                            const string &table_name, const vector<string> &values);
-	//! Unregister partitions (BatchDeletePartition, the data files are left in place). Partitions that do not exist
-	//! are skipped; throws for the first partition Glue refuses, after retrying the errors that may pass.
-	static void BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-	                                  const string &table_name, const vector<vector<string>> &partitions);
+	//! Unregister partitions (BatchDeletePartition, the data files are left in place) and return those that do not
+	//! exist; throws for the first partition Glue refuses, after retrying the errors that may pass.
+	static set<vector<string>> BatchDeletePartitions(ClientContext &context, GlueCatalog &catalog,
+	                                                 const string &database_name, const string &table_name,
+	                                                 const vector<vector<string>> &partitions);
 	//! Which of 'partitions' exist (BatchGetPartition)
 	static set<vector<string>> ExistingPartitions(ClientContext &context, GlueCatalog &catalog,
 	                                              const string &database_name, const string &table_name,
@@ -132,6 +155,15 @@ public:
 	static map<vector<string>, string> PartitionLocations(ClientContext &context, GlueCatalog &catalog,
 	                                                      const string &database_name, const string &table_name,
 	                                                      const vector<vector<string>> &partitions);
+	//! Record the statistics of the files written to each of 'partitions' in one BatchGetPartition +
+	//! BatchUpdatePartition pass: a created partition gets them, an existing one with all three set to a count gets
+	//! them added, an existing one without keeps its parameters. They are removed where they can not be exact: no
+	//! statistics given, a sum past 64 bits, or a partition registered at another location than the files.
+	static void AddPartitionStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+	                                   const string &table_name, const vector<GluePartitionStatistics> &partitions);
+	//! Remove numRows, numFiles and totalSize from those of 'partitions' that have them (BatchUpdatePartition)
+	static void RemovePartitionStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+	                                      const string &table_name, const vector<vector<string>> &partitions);
 	//! Change the values of a partition, keeping its location and everything else (UpdatePartition). 'partition'
 	//! is the partition as fetched; the caller has checked that no partition has 'new_values'. Returns the
 	//! location, which the rename keeps.
@@ -139,11 +171,20 @@ public:
 	                              const string &table_name, const GluePartitionDetails &partition,
 	                              const vector<string> &new_values);
 	//! List the partitions of a Hive table (GetPartitions, all pages)
+	//! With an 'expression' (Glue's partition filter syntax), only the partitions it matches
+	//! 'expression_rejected', when given, is set when Glue refused 'expression' instead of the refusal failing the
+	//! call; no partitions come back with it set, and the reason is logged where Glue reported it
 	static vector<GluePartitionInfo> GetPartitions(ClientContext &context, GlueCatalog &catalog,
-	                                               const string &database_name, const string &table_name);
+	                                               const string &database_name, const string &table_name,
+	                                               const string &expression = string(),
+	                                               optional_ptr<bool> expression_rejected = nullptr);
+	//! GetPartitions of several tables, their requests run as tasks on DuckDB's threads. The first failed request
+	//! stops the requests not yet sent and is kept on its table; only an interrupt is thrown
+	static void GetPartitionsOfTables(ClientContext &context, GlueCatalog &catalog, vector<GluePartitionLoad> &tables);
 	//! Register partitions of a Hive table (BatchCreatePartition); their StorageDescriptor is the one of 'table',
-	//! as fetched, with each partition's location. Partitions that already exist are skipped and returned, wherever
-	//! they are registered; throws for the first partition Glue refuses, after retrying the errors that may pass.
+	//! as fetched, with each partition's location, and no parameters. Partitions that already
+	//! exist are skipped and returned, wherever they are registered; throws for the first partition Glue refuses, after
+	//! retrying the errors that may pass.
 	static vector<GluePartitionInput> BatchCreatePartitions(ClientContext &context, GlueCatalog &catalog,
 	                                                        const GlueTableInfo &table,
 	                                                        const vector<GluePartitionInput> &partitions);

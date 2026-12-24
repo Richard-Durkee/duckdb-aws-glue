@@ -1,5 +1,8 @@
 #include "planning/hive_query_cache.hpp"
 
+#include "core/hive_location.hpp"
+
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -13,36 +16,21 @@ namespace duckdb {
 static constexpr const char *HIVE_QUERY_CACHE = "glue_hive_query_cache";
 static constexpr const char *HIVE_LISTING_CACHE = "glue_listing_cache";
 
-shared_ptr<MultiFileList> HiveDirectoryListingEntry::GetOrList(ClientContext &context, const string &glob) {
-	annotated_lock_guard<annotated_mutex> guard(lock);
-	if (!listing) {
-		auto &fs = FileSystem::GetFileSystem(context);
-		listing = shared_ptr<MultiFileList>(fs.GlobFileList(glob, FileGlobOptions::ALLOW_EMPTY));
-	}
-	return listing;
-}
-
 namespace {
 
 //! The directory listings of Glue tables, kept across statements under glue_cache_listings
 class HiveListingCache : public ClientContextState {
 public:
 	shared_ptr<MultiFileList> GetListing(ClientContext &context, const string &glob) {
-		shared_ptr<HiveDirectoryListingEntry> entry;
-		{
-			annotated_lock_guard<annotated_mutex> guard(lock);
-			auto &slot = listings[glob];
-			if (!slot) {
-				slot = make_shared_ptr<HiveDirectoryListingEntry>();
-			}
-			entry = slot;
-		}
-		return entry->GetOrList(context, glob);
+		return listings.Get(context, glob);
+	}
+
+	void Drop(const string &glob, const shared_ptr<MultiFileList> &listing) {
+		listings.Drop(glob, listing);
 	}
 
 	void Clear() {
-		annotated_lock_guard<annotated_mutex> guard(lock);
-		listings.clear();
+		listings.Clear();
 	}
 
 	void QueryEnd(ClientContext &context) override {
@@ -64,21 +52,60 @@ public:
 	}
 
 private:
-	annotated_mutex lock;
-	unordered_map<string, shared_ptr<HiveDirectoryListingEntry>> listings DUCKDB_GUARDED_BY(lock);
+	HiveDirectoryListings listings;
 };
 
 } // namespace
 
+shared_ptr<MultiFileList> HiveDirectoryListings::Get(ClientContext &context, const string &glob) {
+	shared_ptr<HiveDirectoryListingEntry> entry;
+	{
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		auto &slot = listings[glob];
+		if (!slot) {
+			slot = make_shared_ptr<HiveDirectoryListingEntry>();
+		}
+		entry = slot;
+	}
+	// lock per glob: GlobFileList fetches the first page right away, and other listings must not wait behind it
+	annotated_lock_guard<annotated_mutex> guard(entry->lock);
+	if (!entry->listing) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		entry->listing = shared_ptr<MultiFileList>(fs.GlobFileList(glob, FileGlobOptions::ALLOW_EMPTY));
+	}
+	return entry->listing;
+}
+
+void HiveDirectoryListings::Drop(const string &glob, const shared_ptr<MultiFileList> &listing) {
+	shared_ptr<HiveDirectoryListingEntry> entry;
+	{
+		annotated_lock_guard<annotated_mutex> guard(lock);
+		auto found = listings.find(glob);
+		if (found == listings.end()) {
+			return;
+		}
+		entry = found->second;
+	}
+	annotated_lock_guard<annotated_mutex> guard(entry->lock);
+	if (entry->listing == listing) {
+		entry->listing.reset();
+	}
+}
+
+void HiveDirectoryListings::Clear() {
+	annotated_lock_guard<annotated_mutex> guard(lock);
+	listings.clear();
+}
+
 void ClearHiveListingCache(ClientContext &context) {
-	auto cache = context.registered_state->Get<HiveListingCache>(HIVE_LISTING_CACHE);
+	auto cache = context.GetContext().GetRegisteredState().Get<HiveListingCache>(HIVE_LISTING_CACHE);
 	if (cache) {
 		cache->Clear();
 	}
 }
 
 shared_ptr<HiveQueryCache> HiveQueryCache::Get(ClientContext &context) {
-	return context.registered_state->GetOrCreate<HiveQueryCache>(HIVE_QUERY_CACHE);
+	return context.GetContext().GetRegisteredState().GetOrCreate<HiveQueryCache>(HIVE_QUERY_CACHE);
 }
 
 string HiveQueryCache::TableKey(const string &catalog, const string &database, const string &table) {
@@ -86,10 +113,12 @@ string HiveQueryCache::TableKey(const string &catalog, const string &database, c
 }
 
 void HiveQueryCache::QueryEnd(ClientContext &context) {
+	partitions.Clear();
+	directory_listings.Clear();
 	annotated_lock_guard<annotated_mutex> guard(lock);
 	glue_tables.clear();
 	samples.clear();
-	directory_listings.clear();
+	footers.clear();
 	scan_count = 0;
 }
 
@@ -107,6 +136,12 @@ shared_ptr<GlueTableEntry> HiveQueryCache::GetGlueTable(const string &key) {
 	return entry;
 }
 
+shared_ptr<GlueTableEntry> HiveQueryCache::FindGlueTable(const string &key) {
+	annotated_lock_guard<annotated_mutex> guard(lock);
+	auto entry = glue_tables.find(key);
+	return entry == glue_tables.end() ? nullptr : entry->second;
+}
+
 shared_ptr<HiveTableSampleEntry> HiveQueryCache::GetSample(const string &table) {
 	annotated_lock_guard<annotated_mutex> guard(lock);
 	auto &entry = samples[table];
@@ -116,39 +151,63 @@ shared_ptr<HiveTableSampleEntry> HiveQueryCache::GetSample(const string &table) 
 	return entry;
 }
 
-shared_ptr<MultiFileList> HiveQueryCache::GetListing(ClientContext &context, const string &glob,
-                                                     bool cache_in_connection) {
-	if (cache_in_connection) {
-		// the connection's listings (glue_cache_listings): kept for later statements, cleared with the metadata cache
-		return context.registered_state->GetOrCreate<HiveListingCache>(HIVE_LISTING_CACHE)->GetListing(context, glob);
+shared_ptr<HiveFooterEntry> HiveQueryCache::GetFooters(const string &key) {
+	annotated_lock_guard<annotated_mutex> guard(lock);
+	auto &entry = footers[key];
+	if (!entry) {
+		entry = make_shared_ptr<HiveFooterEntry>();
 	}
-	shared_ptr<HiveDirectoryListingEntry> entry;
-	{
-		annotated_lock_guard<annotated_mutex> guard(lock);
-		auto &slot = directory_listings[glob];
-		if (!slot) {
-			slot = make_shared_ptr<HiveDirectoryListingEntry>();
-		}
-		entry = slot;
-	}
-	return entry->GetOrList(context, glob);
+	return entry;
 }
 
-shared_ptr<const vector<GluePartitionInfo>> GetTablePartitions(ClientContext &context, const HiveScanInfo &info) {
-	auto entry = HiveQueryCache::Get(context)->GetGlueTable(
-	    HiveQueryCache::TableKey(info.catalog_name, info.database_name, info.table_name));
-	// per table, so the Glue calls for different tables do not wait on each other
-	annotated_lock_guard<annotated_mutex> guard(entry->lock);
-	if (!entry->partitions) {
-		auto &catalog = Catalog::GetCatalog(context, Identifier(info.catalog_name)).Cast<GlueCatalog>();
-		auto load = [&]() {
-			return make_shared_ptr<const vector<GluePartitionInfo>>(
-			    GlueAPI::GetPartitions(context, catalog, info.database_name, info.table_name));
-		};
-		auto cache = GlueTransactionCache::Of(context, catalog);
-		entry->partitions = cache ? cache->GetPartitions(info.database_name, info.table_name, load) : load();
+void HiveQueryCache::ReadListing(ClientContext &context, const string &glob, bool cache_in_connection,
+                                 const std::function<void(MultiFileList &)> &read) {
+	shared_ptr<MultiFileList> listing;
+	if (cache_in_connection) {
+		// the connection's listings (glue_cache_listings): kept for later statements, cleared with the metadata cache
+		listing = context.GetContext()
+		              .GetRegisteredState()
+		              .GetOrCreate<HiveListingCache>(HIVE_LISTING_CACHE)
+		              ->GetListing(context, glob);
+	} else {
+		listing = directory_listings.Get(context, glob);
 	}
-	return entry->partitions;
+	try {
+		read(*listing);
+	} catch (InterruptException &) {
+		throw;
+	} catch (...) {
+		if (cache_in_connection) {
+			auto cache = context.GetContext().GetRegisteredState().Get<HiveListingCache>(HIVE_LISTING_CACHE);
+			if (cache) {
+				cache->Drop(glob, listing);
+			}
+		} else {
+			directory_listings.Drop(glob, listing);
+		}
+		throw;
+	}
+}
+
+void HiveQueryCache::ReadDirectoryListing(ClientContext &context, const string &directory, bool cache_in_connection,
+                                          const std::function<void(MultiFileList &)> &read) {
+	auto key = directory;
+	StringUtil::RTrim(key, "/");
+	ReadListing(context, LocationGlob(key), cache_in_connection, read);
+}
+
+shared_ptr<const vector<GluePartitionInfo>> FindTablePartitions(ClientContext &context, const HiveScanInfo &info) {
+	auto entry = HiveQueryCache::Get(context)->FindGlueTable(info.CacheKey());
+	if (!entry) {
+		return nullptr;
+	}
+	auto expression = info.PartitionExpression();
+	annotated_lock_guard<annotated_mutex> guard(entry->lock);
+	if (expression.empty()) {
+		return entry->partitions;
+	}
+	auto filtered = entry->filtered_partitions.find(expression);
+	return filtered == entry->filtered_partitions.end() ? nullptr : filtered->second;
 }
 
 } // namespace duckdb

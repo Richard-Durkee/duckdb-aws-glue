@@ -21,6 +21,14 @@
 			"env_value": "176760123605"
 		},
 		{
+			"env_name": "GLUE_TEST_DB",
+			"env_value": "default"
+		},
+		{
+			"env_name": "GLUE_TEST_DB_SQL",
+			"env_value": "\"default\""
+		},
+		{
 			"env_name": "GLUE_ENDPOINT",
 			"env_value": ""
 		},
@@ -36,6 +44,7 @@
 				"test/sql/hive/dml/insert/insert_into_bucketed_table.test",
 				"test/sql/hive/dml/formats/csv/test_csv_serde_properties.test",
 				"test/sql/hive/hive_scan/scan_partitioned/test_partition_storage_format.test",
+				"test/sql/hive/hive_scan/scan_partitioned/test_partition_storage_plan_copy.test",
 				"test/sql/hive/hive_scan/unreadable_tables.test",
 				"test/sql/hive/functions/glue_get_partition_response.test",
 				"test/sql/hive/ddl/create_table/create_table_struct_field_names.test",
@@ -71,7 +80,15 @@
 				"test/sql/hive/catalog/connection_cache.test",
 				"test/sql/hive/catalog/bare_statement_cache.test",
 				"test/sql/hive/hive_scan/scan_partitioned/test_lazy_partitions.test",
-				"test/sql/hive/ddl/glue_calls_per_ddl.test"
+				"test/sql/hive/hive_scan/scan_partitioned/test_limit_bound_scan.test",
+				"test/sql/hive/ddl/glue_calls_per_ddl.test",
+				"test/sql/hive/logging/glue_request_metrics.test"
+			]
+		},
+		{
+			"reason": "counts moto's GetTables requests per database listing, and lists every database of the catalog many times: an AWS catalog has other databases and may page differently",
+			"paths": [
+				"test/sql/hive/ddl/show_all_tables_parallel.test"
 			]
 		},
 		{
@@ -83,9 +100,17 @@
 			]
 		},
 		{
-			"reason": "needs the fixture tables with other engines' InputFormats that scripts/docker-compose.yml creates in the local Glue",
+			"reason": "needs the fixture tables with other engines' InputFormats and with type names spelled with spaces that scripts/docker-compose.yml creates in the local Glue",
 			"paths": [
-				"test/sql/hive/bugs/foreign_input_format_as_hive.test"
+				"test/sql/hive/bugs/foreign_input_format_as_hive.test",
+				"test/sql/hive/bugs/glue_type_with_spaces.test"
+			]
+		},
+		{
+			"reason": "the pinned iceberg extension (4c0c087) binds the Avro COPY function of its manifests without its function info, so committing an Iceberg INSERT or CTAS fails (\"The COPY TO bind of a copy function was called without its function info\"); fixed upstream in duckdb-iceberg b5db08d, which the duckdb submodule's iceberg patches do not apply to yet",
+			"paths": [
+				"test/sql/cloud_glue/glue_view_iceberg_catalog.test",
+				"test/sql/hive/ddl/views/test_view_iceberg_catalog.test"
 			]
 		}
 	]

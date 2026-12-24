@@ -4,6 +4,7 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_set.hpp"
 
 namespace duckdb {
 
@@ -23,6 +24,18 @@ bool LocationsOverlap(const string &a, const string &b) {
 	return a == b || StringUtil::StartsWith(a, b + "/") || StringUtil::StartsWith(b, a + "/");
 }
 
+string LocationScheme(const string &location) {
+	auto end = location.find("://");
+	if (end == string::npos) {
+		return string();
+	}
+	return StringUtil::Lower(location.substr(0, end));
+}
+
+bool IsS3Scheme(const string &scheme) {
+	return scheme == "s3" || scheme == "s3a" || scheme == "s3n";
+}
+
 bool LocationHasGlob(const string &location) {
 	return FileSystem::HasGlob(location);
 }
@@ -33,6 +46,45 @@ string LocationGlob(const string &location) {
 
 unique_ptr<MultiFileList> ListLocation(FileSystem &fs, const string &location) {
 	return fs.GlobFileList(LocationGlob(location), FileGlobOptions::ALLOW_EMPTY);
+}
+
+vector<OpenFileInfo> HiveLocation::DataFiles(vector<OpenFileInfo> listed, const string &location) {
+	auto prefix = location;
+	StringUtil::RTrim(prefix, "/");
+	prefix += "/";
+	vector<OpenFileInfo> result;
+	for (auto &file : listed) {
+		if (IsDataFile(file, prefix)) {
+			result.push_back(std::move(file));
+		}
+	}
+	return result;
+}
+
+vector<OpenFileInfo> HiveLocation::ListDataFiles(FileSystem &fs, const string &location) {
+	auto directory = location;
+	StringUtil::RTrim(directory, "/");
+	return DataFiles(ListLocation(fs, directory)->GetAllFiles(), directory);
+}
+
+bool HiveLocation::HasFilesNotWritten(const vector<OpenFileInfo> &data_files, const vector<string> &except) {
+	unordered_set<string> skipped;
+	for (auto &path : except) {
+		skipped.insert(ComparableLocation(path));
+	}
+	for (auto &file : data_files) {
+		if (skipped.find(ComparableLocation(file.path)) == skipped.end()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HiveLocation::HasDataFiles(FileSystem &fs, const string &location, const vector<string> &except) {
+	if (LocationHasGlob(location)) {
+		return true;
+	}
+	return HasFilesNotWritten(ListDataFiles(fs, location), except);
 }
 
 Path HivePartitionDirectory(const vector<string> &keys, const vector<string> &values) {

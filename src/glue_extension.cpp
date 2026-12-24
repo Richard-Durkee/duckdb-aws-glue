@@ -13,9 +13,11 @@
 #include "functions/glue_repair_table.hpp"
 #include "execution/glue_written_files.hpp"
 #include "grammar/glue_grammar.hpp"
+#include "planning/hive_limit_bound.hpp"
 #include "planning/stats/hive_stats.hpp"
 #include "api/glue_api.hpp"
 #include "api/glue_http_client.hpp"
+#include "api/glue_request_metrics.hpp"
 #include "core/glue_log_types.hpp"
 #include "duckdb/main/extension_helper.hpp"
 
@@ -60,6 +62,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &instance = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(instance);
 
+	config.AddExtensionOption("glue_partition_filter_pushdown",
+	                          "Give the filters a query has on the partition columns of a Hive table to Glue, so that "
+	                          "GetPartitions returns only the partitions they match instead of all of them. Each scan "
+	                          "then loads its own table's partitions when it first needs them, which turns off the "
+	                          "prefetch of every scanned table's partitions (glue_partition_load_parallelism). "
+	                          "Default false.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption(
 	    "glue_network_calls_via_duckdb",
 	    "Route the Glue API calls of the AWS SDK through DuckDB's HTTP layer (httpfs) instead "
@@ -80,6 +89,21 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "ENDPOINT. At most 10.",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 
+	config.AddExtensionOption("glue_list_tables_parallelism",
+	                          "How many databases to list at the same time when a statement lists the tables of many "
+	                          "(SHOW ALL TABLES, duckdb_tables()). 0 and 1 list one after another. At most 32.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8));
+
+	config.AddExtensionOption("glue_partition_load_parallelism",
+	                          "The number of partitioned Glue tables a statement scans whose partitions are loaded "
+	                          "concurrently, when the first of its scans needs partitions. 1 loads each table's "
+	                          "partitions on its own, when its scan first needs them. Default 8.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(8));
+	config.AddExtensionOption("glue_partition_load_cooldown",
+	                          "After Glue throttles a concurrent partition load (glue_partition_load_parallelism), the "
+	                          "number of seconds every connection loads that Glue catalog's tables one at a time. "
+	                          "Default 300.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(300));
 	config.AddExtensionOption("glue_max_retries",
 	                          "Set a custom retry limit for AWS SDK Glue API calls: the number of retries after the "
 	                          "first attempt fails, 0 meaning no retries (single attempt), at most 10. -1, the "
@@ -130,6 +154,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "the partitions a scan reads. Default false, as for read_parquet with hive partitioning.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 
+	config.AddExtensionOption(HiveLimitBoundScans::SETTING,
+	                          "A scan that only a constant LIMIT of at most this many rows (no OFFSET) and projections "
+	                          "read is planned without an estimate, so planning it loads no partitions and lists "
+	                          "nothing. A LIMIT above late_materialization_max_rows becomes a join of the scan with a "
+	                          "copy of it after join ordering, so only EXPLAIN shows a low row estimate for the copy. "
+	                          "0 turns it off. Default 50.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(HiveLimitBoundScans::DEFAULT_MAX_ROWS));
+
 	config.AddExtensionOption("hive_partition_listing_threshold",
 	                          "When set, a scan reading at least this many partitions below the table location lists "
 	                          "the location once (recursively) instead of one listing per partition. Unset (default), "
@@ -145,6 +177,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "ranges at the same time, when that takes fewer rounds of requests than listing the "
 	                          "location or each partition read. Default true.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+
+	config.AddExtensionOption("glue_write_statistics_max_listings",
+	                          "A parquet INSERT that creates at most this many partitions lists each of their "
+	                          "directories, and records numRows, numFiles and totalSize on those holding only its own "
+	                          "files; one that creates more leaves the partitions it creates without them. 0 lists "
+	                          "none. Default 100.",
+	                          LogicalType::UBIGINT, Value::UBIGINT(100));
 
 	config.AddExtensionOption("hive_footer_statistics_max_files",
 	                          "An unpartitioned parquet scan that reads at most this many files gives the optimizer "
@@ -175,11 +214,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "InternalServiceException, ...) fails the first attempt only. Empty, the default, injects "
 	    "nothing.",
 	    LogicalType::VARCHAR, Value(""), GlueAPI::CheckDebugFailPartitionRegistration, SetScope::SESSION, true);
+	config.AddExtensionOption("glue_debug_fail_partition_loads",
+	                          "For tests: an AWS error name (ThrottlingException, InternalServiceException, ...) that "
+	                          "every GetPartitions request of a concurrent partition load fails with, before it is "
+	                          "sent. A scan loading its own table's partitions is not affected. Empty, the default, "
+	                          "injects nothing.",
+	                          LogicalType::VARCHAR, Value(""), nullptr, SetScope::SESSION, true);
 
 	// The HTTP client factory has to be in place before the first AWS client is constructed
 	InitAWSAPI();
 	RegisterGlueHttpClientFactory(instance);
 	RegisterGlueLogTypes(instance);
+	GlueRequestMetrics::Register(loader);
 
 	// Hive tables are read with read_parquet. A linked parquet is loaded as linked: autoloading would install it first
 	if (!instance.ExtensionIsLoaded("parquet")) {
@@ -191,6 +237,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	if (!instance.ExtensionIsLoaded("parquet")) {
 		throw MissingExtensionException("The glue extension requires the parquet extension to be loaded!");
 	}
+	OptimizerExtension::Register(config, HiveLimitBoundScans());
 	// ATTACH '<catalog id>' (TYPE GLUE)
 	StorageExtension::Register(config, "glue", make_shared_ptr<GlueStorageExtension>());
 

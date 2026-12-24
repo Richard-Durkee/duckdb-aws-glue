@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/enums/file_compression_type.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -144,6 +145,9 @@ public:
 	string GetCompressionLevel() const;
 	//! serialization.null.format ('\N' by default); empty for OpenCSVSerde
 	string GetNullFormat() const;
+	//! Throws when the table or its SerDe holds an Avro schema (avro.schema.literal or avro.schema.url), which
+	//! Hive and Athena read the columns from and DuckDB does not update
+	void ThrowIfAvroSchemaDefined(const string &action) const;
 	//! skip.header.line.count, 0 without
 	idx_t GetHeaderLineCount() const;
 	//! Throws for text tables DuckDB can not read or write: footer lines, JSON header lines, nested csv columns, ...
@@ -164,6 +168,11 @@ private:
 	string GetOpenCSVCharacter(const string &key, const string &fallback) const;
 };
 
+struct GlueDatabaseTables {
+	bool fetched = false;
+	vector<GlueTableInfo> tables;
+};
+
 //! What CreateView / UpdateView write: a Hive style view (TableType VIRTUAL_VIEW) marked as written by DuckDB
 struct GlueViewInfo {
 	//! The Glue database (a DuckDB schema) the view lives in
@@ -179,10 +188,38 @@ struct GlueViewInfo {
 	bool has_column_alias_list = false;
 };
 
+//! The numRows, numFiles and totalSize parameters of a table or partition
+struct GlueBasicStatistics {
+	idx_t num_rows = 0;
+	idx_t num_files = 0;
+	idx_t total_size = 0;
+
+	//! False, leaving this unchanged, when a sum does not fit in 64 bits
+	bool TryAdd(const GlueBasicStatistics &other);
+	//! Write them as the numRows, numFiles and totalSize parameters
+	void WriteTo(unordered_map<string, string> &parameters) const;
+
+	//! Whether numRows, numFiles and totalSize are all set to a count
+	static bool TryRead(const unordered_map<string, string> &parameters, GlueBasicStatistics &result);
+	//! Remove numRows, numFiles and totalSize; returns whether any was there
+	static bool RemoveFrom(unordered_map<string, string> &parameters);
+};
+
 //! A partition of a Hive table to register: the partition values (in partition key order) and its location
 struct GluePartitionInput {
 	vector<string> values;
 	string location;
+};
+
+//! What a write records in the numRows, numFiles and totalSize parameters of a partition it wrote files to
+struct GluePartitionStatistics {
+	vector<string> values;
+	//! The directory the files were written to
+	string location;
+	//! The statistics of those files; unset when they can not be made exact
+	optional<GlueBasicStatistics> statistics;
+	//! Whether this write registered the partition, which then holds no other files
+	bool created = false;
 };
 
 //! A partition of a Hive table as registered in Glue: the partition values (in partition key order, as strings)
@@ -191,7 +228,7 @@ struct GluePartitionInfo {
 	vector<string> values;
 	string location;
 	//! The partition's own StorageDescriptor.InputFormat and SerdeInfo, which Hive reads its files with and which can
-	//! differ from the table's; empty when not known (a hive_scan, a deserialized plan)
+	//! differ from the table's; empty when not known (a hive_scan)
 	string input_format;
 	string serde_library;
 	unordered_map<string, string> serde_parameters;

@@ -1,10 +1,13 @@
 #include "api/glue_api_util.hpp"
 #include "api/glue_http_client.hpp"
+#include "api/glue_request_metrics.hpp"
 #include "catalog/glue_transaction.hpp"
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 
 #include <aws/core/utils/json/JsonSerializer.h>
 #include <aws/glue/model/CreateTableRequest.h>
@@ -15,14 +18,15 @@
 #include <aws/glue/model/SerDeInfo.h>
 #include <aws/glue/model/UpdateTableRequest.h>
 
+#include <chrono>
 #include <functional>
+#include <thread>
 
 namespace duckdb {
 
-vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
-                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied) {
-	GlueHttpClientContextScope http_scope(context);
-	auto client = GetClient(context, catalog);
+static vector<GlueTableInfo> FetchTables(Aws::Glue::GlueClient &client, ClientContext &context, GlueCatalog &catalog,
+                                         const string &database_name, bool single_page, optional_ptr<bool> has_more,
+                                         bool throw_if_denied) {
 	vector<GlueTableInfo> result;
 	if (has_more) {
 		*has_more = false;
@@ -35,7 +39,7 @@ vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &ca
 		if (!next_token.empty()) {
 			request.SetNextToken(next_token);
 		}
-		auto outcome = client->GetTables(request);
+		auto outcome = client.GetTables(request);
 		if (!outcome.IsSuccess()) {
 			// the database was dropped after it was listed: it has no tables to list
 			if (IsEntityNotFound(outcome)) {
@@ -64,9 +68,75 @@ vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &ca
 	return result;
 }
 
+vector<GlueTableInfo> GlueAPI::GetTables(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                         bool single_page, optional_ptr<bool> has_more, bool throw_if_denied) {
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	return FetchTables(*client, context, catalog, database_name, single_page, has_more, throw_if_denied);
+}
+
+class FetchDatabaseTablesTask : public BaseExecutorTask {
+public:
+	FetchDatabaseTablesTask(TaskExecutor &executor, ClientContext &context, Aws::Glue::GlueClient &client,
+	                        GlueCatalog &catalog, const vector<string> &database_names, atomic<idx_t> &next,
+	                        vector<GlueDatabaseTables> &results)
+	    : BaseExecutorTask(executor), context(context), client(client), catalog(catalog),
+	      database_names(database_names), next(next), results(results) {
+	}
+
+	void ExecuteTask() override {
+		GlueCallScope call_scope(context);
+		while (!context.IsInterrupted()) {
+			auto index = next++;
+			if (index >= database_names.size()) {
+				return;
+			}
+			try {
+				// a refused listing throws, as in GlueTableSet::LoadEntries, which handles it when the scan gets there
+				results[index].tables =
+				    FetchTables(client, context, catalog, database_names[index], false, nullptr, true);
+				results[index].fetched = true;
+			} catch (const GlueException &) {
+				// the scan lists it again and reports the error there
+			}
+		}
+	}
+	string TaskType() const override {
+		return "FetchDatabaseTablesTask";
+	}
+
+private:
+	ClientContext &context;
+	Aws::Glue::GlueClient &client;
+	GlueCatalog &catalog;
+	const vector<string> &database_names;
+	atomic<idx_t> &next;
+	vector<GlueDatabaseTables> &results;
+};
+
+vector<GlueDatabaseTables> GlueAPI::GetTablesOfDatabases(ClientContext &context, GlueCatalog &catalog,
+                                                         const vector<string> &database_names, idx_t parallelism) {
+	vector<GlueDatabaseTables> results(database_names.size());
+	if (database_names.empty()) {
+		return results;
+	}
+	GlueCallScope call_scope(context);
+	auto client = GetClient(context, catalog);
+	atomic<idx_t> next(0);
+	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
+	auto tasks = MinValue<idx_t>(parallelism, database_names.size());
+	for (idx_t i = 0; i < tasks; i++) {
+		executor.ScheduleTask(
+		    make_uniq<FetchDatabaseTablesTask>(executor, context, *client, catalog, database_names, next, results));
+	}
+	executor.WorkOnTasks();
+	context.BlockingInterruptCheck();
+	return results;
+}
+
 bool GlueAPI::GetAnyTableName(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                               string &table_name) {
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	Aws::String next_token;
 	do {
@@ -93,7 +163,7 @@ bool GlueAPI::GetAnyTableName(ClientContext &context, GlueCatalog &catalog, cons
 
 bool GlueAPI::GetTable(ClientContext &context, GlueCatalog &catalog, const string &database_name,
                        const string &table_name, GlueTableInfo &result, string *raw_json) {
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	Aws::Glue::Model::GetTableRequest request;
 	SetCatalogId(request, catalog);
@@ -121,7 +191,7 @@ GlueCreateOutcome GlueAPI::CreateHiveTable(ClientContext &context, GlueCatalog &
 		throw InvalidInputException("Can not create Hive table '%s.%s' without a location", table.schema_name,
 		                            table.name);
 	}
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 
 	// An external table, described the way Hive / Athena / Spark expect it for the file format
@@ -239,6 +309,9 @@ static void SetViewDefinition(Aws::Glue::Model::TableInput &table_input, const G
 	if (!view.columns.empty()) {
 		storage_descriptor.SetColumns(ToAwsColumns(view.columns));
 	}
+	// Spark's Glue client and Trino fail without a SerdeInfo; an empty Location makes Spark refuse the view
+	storage_descriptor.SetSerdeInfo(Aws::Glue::Model::SerDeInfo());
+	storage_descriptor.SetLocation("");
 	table_input.SetStorageDescriptor(storage_descriptor);
 }
 
@@ -254,12 +327,13 @@ static Aws::Glue::Model::TableInput ToViewTableInput(const GlueViewInfo &view) {
 
 static void UpdateGlueTable(const std::shared_ptr<Aws::Glue::GlueClient> &client, GlueCatalog &catalog,
                             const GlueTableInfo &bound,
-                            const std::function<void(Aws::Glue::Model::TableInput &)> &modify);
+                            const std::function<void(Aws::Glue::Model::TableInput &)> &modify,
+                            bool skip_archive = false);
 
 GlueCreateOutcome GlueAPI::CreateView(ClientContext &context, GlueCatalog &catalog, const GlueViewInfo &view) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "CreateView");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 
 	Aws::Glue::Model::CreateTableRequest request;
@@ -280,7 +354,7 @@ void GlueAPI::UpdateView(ClientContext &context, GlueCatalog &catalog, const Glu
                          const GlueTableInfo &bound) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdateView");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	// CREATE OR REPLACE keeps what is not the definition: the description, owner and parameters other engines or
 	// users set stay, the SQL, the columns and our own parameters are replaced
@@ -293,10 +367,10 @@ void GlueAPI::UpdateView(ClientContext &context, GlueCatalog &catalog, const Glu
 }
 
 //! UpdateTable replaces the whole definition: build the TableInput from the Table 'bound' was fetched as, let
-//! 'modify' change it, and send it back
+//! 'modify' change it, and send it back. With 'skip_archive' Glue keeps no version of the definition it replaces.
 static void UpdateGlueTable(const std::shared_ptr<Aws::Glue::GlueClient> &client, GlueCatalog &catalog,
                             const GlueTableInfo &bound,
-                            const std::function<void(Aws::Glue::Model::TableInput &)> &modify) {
+                            const std::function<void(Aws::Glue::Model::TableInput &)> &modify, bool skip_archive) {
 	auto &table = FetchedTable(bound);
 
 	Aws::Glue::Model::TableInput table_input;
@@ -345,6 +419,9 @@ static void UpdateGlueTable(const std::shared_ptr<Aws::Glue::GlueClient> &client
 	if (table.VersionIdHasBeenSet()) {
 		update_request.SetVersionId(table.GetVersionId());
 	}
+	if (skip_archive) {
+		update_request.SetSkipArchive(true);
+	}
 	auto update_outcome = client->UpdateTable(update_request);
 	if (!update_outcome.IsSuccess()) {
 		if (update_outcome.GetError().GetErrorType() == Aws::Glue::GlueErrors::CONCURRENT_MODIFICATION) {
@@ -360,7 +437,7 @@ void GlueAPI::UpdateTableColumns(ClientContext &context, GlueCatalog &catalog, c
                                  const vector<GlueColumn> &columns) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdateTable");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	UpdateGlueTable(client, catalog, bound, [&](Aws::Glue::Model::TableInput &table_input) {
 		auto storage_descriptor = table_input.GetStorageDescriptor();
@@ -373,7 +450,7 @@ void GlueAPI::UpdateTablePartitionKeys(ClientContext &context, GlueCatalog &cata
                                        const vector<GlueColumn> &partition_keys) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdateTable");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	UpdateGlueTable(client, catalog, bound, [&](Aws::Glue::Model::TableInput &table_input) {
 		table_input.SetPartitionKeys(ToAwsColumns(partition_keys));
@@ -384,7 +461,7 @@ void GlueAPI::UpdateTableDescription(ClientContext &context, GlueCatalog &catalo
                                      const string &description) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdateTable");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	UpdateGlueTable(client, catalog, bound, [&](Aws::Glue::Model::TableInput &table_input) {
 		// Glue has no explicit "unset Description"; set it to the given value (empty clears it on the next GetTable)
@@ -404,20 +481,97 @@ void GlueAPI::SetTableLocation(ClientContext &context, GlueCatalog &catalog, con
                                const string &location) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "UpdateTable");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	UpdateGlueTable(client, catalog, bound, [&](Aws::Glue::Model::TableInput &table_input) {
 		auto storage_descriptor = table_input.GetStorageDescriptor();
 		storage_descriptor.SetLocation(location);
 		table_input.SetStorageDescriptor(storage_descriptor);
+		// the statistics count the files at the old location
+		auto parameters = ToStdMap(table_input.GetParameters());
+		GlueBasicStatistics::RemoveFrom(parameters);
+		table_input.SetParameters(ToAwsMap(parameters));
 	});
+}
+
+//! Fetch the table and send it back with the parameters 'modify' changes (nothing is sent when it returns false);
+//! fetched again when another client changed the table in between. False when every attempt lost to such a change.
+//! Keeps no table version: Glue allows 100,000 per table, and one per INSERT would use them up, after which every
+//! UpdateTable of the table fails, the DDL of other engines included.
+static bool UpdateTableParametersWithRetry(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                           const string &table_name,
+                                           const std::function<bool(unordered_map<string, string> &)> &modify) {
+	constexpr idx_t MAX_ATTEMPTS = 4;
+	for (idx_t attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		if (attempt > 0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100 << (2 * (attempt - 1))));
+		}
+		GlueTableInfo current;
+		if (!GlueAPI::GetTable(context, catalog, database_name, table_name, current)) {
+			return true;
+		}
+		auto parameters = ToStdMap(FetchedTable(current).GetParameters());
+		if (!modify(parameters)) {
+			return true;
+		}
+		GlueCallScope call_scope(context);
+		auto client = GlueAPI::GetClient(context, catalog);
+		try {
+			UpdateGlueTable(
+			    client, catalog, current,
+			    [&](Aws::Glue::Model::TableInput &table_input) { table_input.SetParameters(ToAwsMap(parameters)); },
+			    true);
+			return true;
+		} catch (TransactionException &) {
+			// another client changed the table since it was fetched
+		}
+	}
+	return false;
+}
+
+void GlueAPI::AddTableStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                 const string &table_name, const GlueBasicStatistics &statistics) {
+	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
+	CheckWritable(catalog, "UpdateTable");
+	auto added = UpdateTableParametersWithRetry(context, catalog, database_name, table_name,
+	                                            [&](unordered_map<string, string> &parameters) {
+		                                            GlueBasicStatistics total;
+		                                            if (!GlueBasicStatistics::TryRead(parameters, total)) {
+			                                            // unknown statistics stay unknown
+			                                            return false;
+		                                            }
+		                                            if (total.TryAdd(statistics)) {
+			                                            total.WriteTo(parameters);
+		                                            } else {
+			                                            // a count past 64 bits is not one
+			                                            GlueBasicStatistics::RemoveFrom(parameters);
+		                                            }
+		                                            return true;
+	                                            });
+	if (!added) {
+		RemoveTableStatistics(context, catalog, database_name, table_name);
+	}
+}
+
+void GlueAPI::RemoveTableStatistics(ClientContext &context, GlueCatalog &catalog, const string &database_name,
+                                    const string &table_name) {
+	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
+	CheckWritable(catalog, "UpdateTable");
+	auto removed = UpdateTableParametersWithRetry(
+	    context, catalog, database_name, table_name,
+	    [&](unordered_map<string, string> &parameters) { return GlueBasicStatistics::RemoveFrom(parameters); });
+	if (!removed) {
+		throw TransactionException("Glue table \"%s.%s\" kept being changed by another client, so its numRows, "
+		                           "numFiles and totalSize could not be removed",
+		                           database_name, table_name);
+	}
 }
 
 void GlueAPI::UpdateTableParameters(ClientContext &context, GlueCatalog &catalog, const GlueTableInfo &bound,
                                     const vector<pair<string, string>> &set, const vector<string> &unset) {
 	// Reached only through ALTER TABLE, which the binder refuses on a read-only attach before it gets here.
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	UpdateGlueTable(client, catalog, bound, [&](Aws::Glue::Model::TableInput &table_input) {
 		auto parameters = table_input.GetParameters();
@@ -470,7 +624,7 @@ void GlueAPI::DeleteTable(ClientContext &context, GlueCatalog &catalog, const st
                           const string &table_name) {
 	GlueTransactionCache::InvalidateOnExit invalidate(context, catalog);
 	CheckWritable(catalog, "DeleteTable");
-	GlueHttpClientContextScope http_scope(context);
+	GlueCallScope call_scope(context);
 	auto client = GetClient(context, catalog);
 	auto outcome = RequestDeleteTable(*client, catalog, database_name, table_name);
 	if (!outcome.IsSuccess()) {

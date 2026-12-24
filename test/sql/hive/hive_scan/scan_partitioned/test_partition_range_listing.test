@@ -8,54 +8,57 @@ require glue
 
 require-env GLUE_CATALOG_ID
 
+require-env GLUE_TEST_DB
+
 statement ok
 attach '{GLUE_CATALOG_ID}' as my_datalake (
     TYPE glue,
     ENDPOINT '{GLUE_ENDPOINT}',
-    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}'
+    DEFAULT_LOCATION '{DEFAULT_S3_LOCATION}/{TEST_DIR}',
+    DEFAULT_SCHEMA '{GLUE_TEST_DB}'
 );
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.rl_events;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.rl_events;
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.rl_strings;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.rl_strings;
 
 statement ok
-DROP TABLE IF EXISTS my_datalake.default.rl_multi;
+DROP TABLE IF EXISTS my_datalake.{GLUE_TEST_DB}.rl_multi;
 
 statement ok
-CREATE TABLE my_datalake.default.rl_events (v INTEGER, part INTEGER) PARTITIONED BY (part);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.rl_events (v INTEGER, part INTEGER) PARTITIONED BY (part);
 
 # 1100 partitions of two files each
 statement ok
-INSERT INTO my_datalake.default.rl_events SELECT i, i % 1100 FROM range(1100) t(i);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_events SELECT i, i % 1100 FROM range(1100) t(i);
 
 statement ok
-INSERT INTO my_datalake.default.rl_events SELECT i, i % 1100 FROM range(1100, 2200) t(i);
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_events SELECT i, i % 1100 FROM range(1100, 2200) t(i);
 
 # a directory next to the partitions that no partition registers: listed with its range, never read
 statement ok
-COPY (SELECT 1 AS v) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/default/rl_events/part=50_stale/f.parquet';
+COPY (SELECT 1 AS v) TO '{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/rl_events/part=50_stale/f.parquet';
 
 # 1040 partitions a000 to a519 and b000 to b519, of two files each
 statement ok
-CREATE TABLE my_datalake.default.rl_strings (v INTEGER, part VARCHAR) PARTITIONED BY (part);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.rl_strings (v INTEGER, part VARCHAR) PARTITIONED BY (part);
 
 statement ok
-INSERT INTO my_datalake.default.rl_strings
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_strings
 SELECT i, CASE WHEN i < 520 THEN 'a' ELSE 'b' END || lpad((i % 520)::VARCHAR, 3, '0') FROM range(1040) t(i);
 
 statement ok
-INSERT INTO my_datalake.default.rl_strings
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_strings
 SELECT i, CASE WHEN i < 520 THEN 'a' ELSE 'b' END || lpad((i % 520)::VARCHAR, 3, '0') FROM range(1040) t(i);
 
 # 1100 partitions a=0/b=000 to a=9/b=109 of one file each, and a=0 to a=9 with b NULL (__HIVE_DEFAULT_PARTITION__)
 statement ok
-CREATE TABLE my_datalake.default.rl_multi (v INTEGER, a INTEGER, b VARCHAR) PARTITIONED BY (a, b);
+CREATE TABLE my_datalake.{GLUE_TEST_DB}.rl_multi (v INTEGER, a INTEGER, b VARCHAR) PARTITIONED BY (a, b);
 
 statement ok
-INSERT INTO my_datalake.default.rl_multi
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_multi
 SELECT i, i % 10, CASE WHEN i < 1100 THEN lpad((i // 10)::VARCHAR, 3, '0') END FROM range(1110) t(i);
 
 statement ok
@@ -87,7 +90,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_events WHERE part BETWEEN 500 AND 539;
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_events WHERE part BETWEEN 500 AND 539;
 ----
 80	85560
 
@@ -101,7 +104,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_events WHERE part BETWEEN 590 AND 619;
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_events WHERE part BETWEEN 590 AND 619;
 ----
 60	69270
 
@@ -116,7 +119,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_events;
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_events;
 ----
 2200	2418900
 
@@ -130,7 +133,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_events WHERE part % 10 = 5;
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_events WHERE part % 10 = 5;
 ----
 220	242000
 
@@ -152,7 +155,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(e.v) FROM my_datalake.default.rl_events e JOIN (SELECT range AS p FROM range(100, 120)) d ON e.part = d.p;
+SELECT count(*), sum(e.v) FROM my_datalake.{GLUE_TEST_DB}.rl_events e JOIN (SELECT range AS p FROM range(100, 120)) d ON e.part = d.p;
 ----
 40	26380
 
@@ -169,7 +172,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_events WHERE part BETWEEN 500 AND 539;
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_events WHERE part BETWEEN 500 AND 539;
 ----
 80	85560
 
@@ -187,7 +190,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -206,7 +209,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -229,7 +232,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -247,7 +250,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -271,7 +274,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -286,7 +289,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings
 WHERE part BETWEEN 'a010' AND 'a019' OR part BETWEEN 'b010' AND 'b019';
 ----
 40	10980
@@ -305,17 +308,17 @@ RESET glue_cache_listings;
 # a partition read at an s3a:// location below the s3:// table location: no range covers it, so the location and
 # then, once measured, each partition is listed
 statement ok
-CALL glue_add_partition('my_datalake.default.rl_strings', {part: 'b999'},
-    location := replace('{DEFAULT_S3_LOCATION}', 's3://', 's3a://') || '/{TEST_DIR}/default/rl_strings/part=b999');
+CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.rl_strings', {part: 'b999'},
+    location := replace('{DEFAULT_S3_LOCATION}', 's3://', 's3a://') || '/{TEST_DIR}/{GLUE_TEST_DB}/rl_strings/part=b999');
 
 statement ok
-INSERT INTO my_datalake.default.rl_strings VALUES (7, 'b999');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_strings VALUES (7, 'b999');
 
 statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings WHERE part BETWEEN 'b010' AND 'b029' OR part = 'b999';
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings WHERE part BETWEEN 'b010' AND 'b029' OR part = 'b999';
 ----
 41	21587
 
@@ -327,17 +330,17 @@ SELECT * FROM listed_kinds('rl_strings');
 # a partition whose location has a glob character is a range of its own that can not be listed: rather than the ranges
 # part=a0 and part=c*, the location's first page (the sample) and then each partition (part=c*, listed up to its '*')
 statement ok
-CALL glue_add_partition('my_datalake.default.rl_strings', {part: 'c*'},
-    location := '{DEFAULT_S3_LOCATION}/{TEST_DIR}/default/rl_strings/part=c*');
+CALL glue_add_partition('my_datalake.{GLUE_TEST_DB}.rl_strings', {part: 'c*'},
+    location := '{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/rl_strings/part=c*');
 
 statement ok
-INSERT INTO my_datalake.default.rl_strings VALUES (9, 'c*');
+INSERT INTO my_datalake.{GLUE_TEST_DB}.rl_strings VALUES (9, 'c*');
 
 statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_strings WHERE part BETWEEN 'a010' AND 'a029' OR part = 'c*';
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_strings WHERE part BETWEEN 'a010' AND 'a029' OR part = 'c*';
 ----
 41	789
 
@@ -351,7 +354,7 @@ statement ok
 CALL truncate_duckdb_logs();
 
 query II
-SELECT count(*), sum(v) FROM my_datalake.default.rl_multi WHERE a IN (2, 3) AND (b < '020' OR b IS NULL);
+SELECT count(*), sum(v) FROM my_datalake.{GLUE_TEST_DB}.rl_multi WHERE a IN (2, 3) AND (b < '020' OR b IS NULL);
 ----
 42	6105
 
@@ -364,7 +367,7 @@ a=3/b=
 # a range listing that fails fails the scan: here the range part=7, whose prefix a secret sends to a closed port
 statement ok
 CREATE SECRET rl_unreachable (TYPE S3, KEY_ID 'x', SECRET 'y', ENDPOINT 'localhost:1', USE_SSL false,
-    URL_STYLE 'path', SCOPE '{DEFAULT_S3_LOCATION}/{TEST_DIR}/default/rl_events/part=7');
+    URL_STYLE 'path', SCOPE '{DEFAULT_S3_LOCATION}/{TEST_DIR}/{GLUE_TEST_DB}/rl_events/part=7');
 
 statement ok
 SET http_retries = 0;
@@ -373,7 +376,7 @@ SET http_retries = 0;
 set ignore_error_messages
 
 statement error
-SELECT count(*) FROM my_datalake.default.rl_events WHERE part % 10 = 5;
+SELECT count(*) FROM my_datalake.{GLUE_TEST_DB}.rl_events WHERE part % 10 = 5;
 ----
 <REGEX>:.*Could not connect.*rl_events%2Fpart%3D7.*
 
@@ -387,10 +390,10 @@ statement ok
 RESET threads;
 
 statement ok
-DROP TABLE my_datalake.default.rl_events;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.rl_events;
 
 statement ok
-DROP TABLE my_datalake.default.rl_strings;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.rl_strings;
 
 statement ok
-DROP TABLE my_datalake.default.rl_multi;
+DROP TABLE my_datalake.{GLUE_TEST_DB}.rl_multi;

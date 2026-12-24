@@ -152,6 +152,10 @@ plan	3	2	1	NULL	root
 statement ok
 INSERT INTO my_datalake.{GLUE_TEST_DB}.glog_pages SELECT i, 'd' || lpad(i::VARCHAR, 4, '0') FROM range(1001) t(i);
 
+# the location listed page by page, without prefix ranges
+statement ok
+SET hive_partition_listing_ranges = false;
+
 statement ok
 CALL truncate_duckdb_logs();
 
@@ -165,6 +169,9 @@ SELECT count(*), min(files), min(detail), bool_and(duration_ms >= 0) FROM duckdb
 WHERE event = 'listing';
 ----
 1	1000	root (stopped early)	true
+
+statement ok
+RESET hive_partition_listing_ranges;
 
 statement ok
 RESET hive_partition_listing_threshold;

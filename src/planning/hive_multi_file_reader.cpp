@@ -933,7 +933,7 @@ vector<OpenFileInfo> HiveMultiFileList::ListSampleDirectory() const {
 	lock_guard<mutex> lck(lock);
 	PlanListings();
 	auto sample = SampleFromPlan();
-	if (scan_info->partition_keys.empty() || listing_jobs.empty() || next_job != 0) {
+	if (scan_info->partition_keys.empty() || listing_jobs.empty() || next_job != 0 || listing_jobs[0].started) {
 		return std::move(sample.files);
 	}
 	auto &partitions_in_sample = sample.partitions;
